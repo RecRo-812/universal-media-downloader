@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { tauriApi } from "../src/api/tauri";
 import { useAppStore } from "../src/store/appStore";
 import type { HistoryEntry, QueueJobSnapshot } from "../src/api/tauri";
 
@@ -134,5 +135,32 @@ describe("appStore", () => {
 
     expect(useAppStore.getState().components[0].installed).toBe(true);
     expect(useAppStore.getState().components[0].version).toBe("2026.11.23");
+  });
+
+  it("setDefaultDownloadDir persists folder in settings and updates activeDownloadDir", async () => {
+    const initialSettings = {
+      download_dir: "C:/Users/danil/Downloads",
+      proxy_mode: "direct" as const,
+      proxy_url: null,
+      cookie_mode: "none" as const,
+      cookie_browser: "firefox" as const,
+      max_concurrent_downloads: 2,
+      compatible_mp4_default: true,
+    };
+    useAppStore.setState({
+      settings: initialSettings,
+      activeDownloadDir: initialSettings.download_dir,
+    });
+
+    const spy = vi.spyOn(tauriApi, "saveSettings").mockImplementation(async (next) => next);
+    await useAppStore.getState().setDefaultDownloadDir("D:/Videos");
+
+    expect(spy).toHaveBeenCalledWith({
+      ...initialSettings,
+      download_dir: "D:/Videos",
+    });
+    expect(useAppStore.getState().settings?.download_dir).toBe("D:/Videos");
+    expect(useAppStore.getState().activeDownloadDir).toBe("D:/Videos");
+    spy.mockRestore();
   });
 });

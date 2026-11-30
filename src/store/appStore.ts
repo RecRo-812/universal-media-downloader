@@ -32,6 +32,7 @@ interface AppStoreState {
   setupWizardOpen: boolean;
 
   settings: AppSettings | null;
+  activeDownloadDir: string;
   pathsInfo: BootstrapPathsInfo | null;
   cookiesFilePresent: boolean;
   components: EngineStatus[];
@@ -49,6 +50,8 @@ interface AppStoreState {
   installComponents: (targets: EngineKind[]) => Promise<EngineStatus[]>;
   importSystemComponents: (targets: EngineKind[]) => Promise<EngineStatus[]>;
   saveSettings: (next: AppSettings) => Promise<AppSettings>;
+  setActiveDownloadDir: (dir: string) => void;
+  setDefaultDownloadDir: (dir: string) => Promise<AppSettings | null>;
   setCookiesFilePresent: (present: boolean) => void;
   enqueueDownload: (req: EnqueueRequest) => Promise<QueueJobSnapshot>;
   cancelDownload: (jobId: string) => Promise<void>;
@@ -84,6 +87,7 @@ const initialDataState = {
   settingsSectionHint: null as SettingsSectionHint,
   setupWizardOpen: false,
   settings: null as AppSettings | null,
+  activeDownloadDir: "",
   pathsInfo: null as BootstrapPathsInfo | null,
   cookiesFilePresent: false,
   components: [] as EngineStatus[],
@@ -112,6 +116,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         bootstrapped: true,
         bootstrapError: null,
         settings: state.settings,
+        activeDownloadDir: state.settings.download_dir,
         components: state.components,
         queue: state.queue,
         cookiesFilePresent: state.cookies_file_present,
@@ -166,7 +171,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   saveSettings: async (next) => {
     const saved = await tauriApi.saveSettings(next);
-    set({ settings: saved });
+    set({ settings: saved, activeDownloadDir: saved.download_dir });
+    return saved;
+  },
+
+  setActiveDownloadDir: (dir) => set({ activeDownloadDir: dir }),
+
+  setDefaultDownloadDir: async (dir) => {
+    const current = get().settings;
+    set({ activeDownloadDir: dir });
+    if (!current) return null;
+    const saved = await tauriApi.saveSettings({
+      ...current,
+      download_dir: dir,
+    });
+    set({ settings: saved, activeDownloadDir: saved.download_dir });
     return saved;
   },
 

@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../src/store/appStore";
 import { ErrorAlert } from "../src/components/ErrorAlert";
@@ -8,6 +8,7 @@ import { ComponentsView } from "../src/components/ComponentsView";
 import { HistoryView } from "../src/components/HistoryView";
 import { App } from "../src/App";
 import { tauriApi } from "../src/api/tauri";
+import { DownloaderView } from "../src/components/DownloaderView";
 import { QueueList } from "../src/components/QueueList";
 import { SettingsView } from "../src/components/SettingsView";
 
@@ -284,5 +285,55 @@ describe("UI components", () => {
     render(<ComponentsView />);
     expect(screen.getByText(/Найдено на ПК \(2026\.11\.23\)/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Взять с ПК/i })).toBeInTheDocument();
+  });
+
+  it("DownloaderView lets user set active download folder as default after probing", async () => {
+    useAppStore.setState({
+      settings: {
+        download_dir: "C:/Users/danil/Downloads",
+        proxy_mode: "direct",
+        proxy_url: null,
+        cookie_mode: "none",
+        cookie_browser: "firefox",
+        max_concurrent_downloads: 2,
+        compatible_mp4_default: true,
+      },
+      activeDownloadDir: "D:/Clips",
+    });
+
+    vi.spyOn(tauriApi, "probeUrl").mockResolvedValue({
+      url: "https://youtube.com/watch?v=1",
+      id: "1",
+      title: "Test Video",
+      extractor: "YouTube",
+      channel: "Channel",
+      duration_sec: 60,
+      thumbnail_url: null,
+      is_live: false,
+      available_heights: [1080, 720],
+    });
+    const saveSpy = vi.spyOn(tauriApi, "saveSettings").mockImplementation(async (next) => next);
+
+    render(<DownloaderView />);
+    fireEvent.change(screen.getByPlaceholderText(/youtube\.com/i), {
+      target: { value: "https://youtube.com/watch?v=1" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Найти видео/i }));
+    });
+
+    const makeDefaultBtn = await screen.findByRole("button", {
+      name: /Сделать папкой по умолчанию/i,
+    });
+    expect(screen.getByDisplayValue("D:/Clips")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(makeDefaultBtn);
+    });
+    expect(saveSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ download_dir: "D:/Clips" }),
+    );
+    expect(await screen.findByText(/Сохранена по умолчанию/i)).toBeInTheDocument();
+    vi.restoreAllMocks();
   });
 });

@@ -38,6 +38,7 @@ export function SettingsView() {
   const settingsSectionHint = useAppStore((s) => s.settingsSectionHint);
   const clearSettingsSectionHint = useAppStore((s) => s.clearSettingsSectionHint);
   const saveSettings = useAppStore((s) => s.saveSettings);
+  const setDefaultDownloadDir = useAppStore((s) => s.setDefaultDownloadDir);
   const setCookiesFilePresent = useAppStore((s) => s.setCookiesFilePresent);
 
   const [draft, setDraft] = useState<AppSettings | null>(settings);
@@ -127,8 +128,14 @@ export function SettingsView() {
       title: "Папка для скачанных файлов по умолчанию",
     });
     if (typeof selected === "string" && selected.trim()) {
+      setError(null);
       setDraft({ ...draft, download_dir: selected });
-      setSavedNotice(false);
+      try {
+        await setDefaultDownloadDir(selected);
+        setSavedNotice(true);
+      } catch (err) {
+        setError(normalizeAppError(err));
+      }
     }
   };
 

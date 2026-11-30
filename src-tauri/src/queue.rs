@@ -1018,10 +1018,10 @@ mod tests {
         settings.max_concurrent_downloads = 1;
 
         let started_titles: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
-        let release_notify = Arc::new(Notify::new());
+        let release_flag = Arc::new(AtomicBool::new(false));
 
         let started_clone = started_titles.clone();
-        let release_clone = release_notify.clone();
+        let release_clone = release_flag.clone();
         let runner: JobRunner = Arc::new(move |ctx| {
             let started = started_clone.clone();
             let release = release_clone.clone();
@@ -1031,15 +1031,13 @@ mod tests {
                     if ctx.cancel_flag.load(Ordering::Acquire) {
                         return JobExecutionOutcome::Cancelled;
                     }
-                    tokio::select! {
-                        _ = release.notified() => {
-                            return JobExecutionOutcome::Completed {
-                                file_path: Some(ctx.spec.output_dir.join("done.mp4")),
-                                file_size_bytes: Some(1024),
-                            };
-                        }
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                    if release.load(Ordering::Acquire) {
+                        return JobExecutionOutcome::Completed {
+                            file_path: Some(ctx.spec.output_dir.join("done.mp4")),
+                            file_size_bytes: Some(1024),
+                        };
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
         });
@@ -1070,14 +1068,24 @@ mod tests {
         let job1 = manager.enqueue(make_req("Job 1")).await.unwrap();
         let job2 = manager.enqueue(make_req("Job 2")).await.unwrap();
 
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        for _ in 0..50 {
+            if !started_titles.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(started_titles.lock().unwrap().as_slice(), &[job1.id.clone()]);
 
         let cancelled = manager.cancel(&job2.id).await.unwrap();
         assert_eq!(cancelled.status, JobStatus::Cancelled);
 
-        release_notify.notify_waiters();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        release_flag.store(true, Ordering::Release);
+        for _ in 0..100 {
+            if manager.active_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         let jobs = manager.list_jobs().await;
         let j1 = jobs.iter().find(|j| j.id == job1.id).unwrap();

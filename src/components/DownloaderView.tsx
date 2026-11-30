@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  CheckCircle2,
   ClipboardPaste,
   Download,
   Film,
@@ -34,6 +35,9 @@ const QUALITY_PRESETS: Array<{ height: number; label: string }> = [
 
 export function DownloaderView() {
   const settings = useAppStore((s) => s.settings);
+  const activeDownloadDir = useAppStore((s) => s.activeDownloadDir);
+  const setActiveDownloadDir = useAppStore((s) => s.setActiveDownloadDir);
+  const setDefaultDownloadDir = useAppStore((s) => s.setDefaultDownloadDir);
   const enqueueDownload = useAppStore((s) => s.enqueueDownload);
   const redownloadUrl = useAppStore((s) => s.redownloadUrl);
   const clearRedownloadUrl = useAppStore((s) => s.clearRedownloadUrl);
@@ -46,7 +50,8 @@ export function DownloaderView() {
   const [mode, setMode] = useState<OutputMode>("video_mp4");
   const [maxHeight, setMaxHeight] = useState<number | null>(null);
   const [compatibleMp4, setCompatibleMp4] = useState(true);
-  const [outputDir, setOutputDir] = useState("");
+  const [saveAsDefault, setSaveAsDefault] = useState(true);
+  const [defaultSavedBadge, setDefaultSavedBadge] = useState(false);
   const [clip, setClip] = useState<TimeRangeValue>({
     enabled: false,
     start: "00:00",
@@ -55,12 +60,18 @@ export function DownloaderView() {
     forceKeyframes: false,
   });
 
+  const outputDir = activeDownloadDir || settings?.download_dir || "";
+  const isCurrentDefault =
+    Boolean(outputDir) && outputDir === settings?.download_dir;
+
   useEffect(() => {
     if (settings) {
-      setOutputDir((prev) => prev || settings.download_dir);
+      if (!activeDownloadDir) {
+        setActiveDownloadDir(settings.download_dir);
+      }
       setCompatibleMp4(settings.compatible_mp4_default);
     }
-  }, [settings]);
+  }, [settings, activeDownloadDir, setActiveDownloadDir]);
 
   const runProbe = async (targetUrl: string) => {
     const cleaned = targetUrl.trim();
@@ -126,7 +137,29 @@ export function DownloaderView() {
       title: "Выберите папку для сохранения",
     });
     if (typeof selected === "string" && selected.trim()) {
-      setOutputDir(selected);
+      setDefaultSavedBadge(false);
+      if (saveAsDefault) {
+        try {
+          await setDefaultDownloadDir(selected);
+          setDefaultSavedBadge(true);
+        } catch (err) {
+          setActiveDownloadDir(selected);
+          setProbeError(normalizeAppError(err));
+        }
+      } else {
+        setActiveDownloadDir(selected);
+      }
+    }
+  };
+
+  const handleMakeDefault = async () => {
+    if (!outputDir) return;
+    setProbeError(null);
+    try {
+      await setDefaultDownloadDir(outputDir);
+      setDefaultSavedBadge(true);
+    } catch (err) {
+      setProbeError(normalizeAppError(err));
     }
   };
 
@@ -372,10 +405,27 @@ export function DownloaderView() {
 
           {/* Output folder + Download CTA */}
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-1">
-            <div className="min-w-0 flex-1">
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Папка сохранения
-              </label>
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-slate-700">
+                  Папка сохранения
+                </label>
+                {isCurrentDefault ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                    <CheckCircle2 className="h-3 w-3" />
+                    {defaultSavedBadge ? "Сохранена по умолчанию" : "По умолчанию"}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleMakeDefault()}
+                    className="text-[11px] font-medium text-blue-700 hover:text-blue-800 underline hover:no-underline"
+                  >
+                    Сделать папкой по умолчанию
+                  </button>
+                )}
+              </div>
+
               <div className="flex items-center gap-2">
                 <input
                   type="text"
@@ -385,13 +435,23 @@ export function DownloaderView() {
                 />
                 <button
                   type="button"
-                  onClick={handleChooseFolder}
+                  onClick={() => void handleChooseFolder()}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 shrink-0 transition-colors"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
                   Выбрать
                 </button>
               </div>
+
+              <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={saveAsDefault}
+                  onChange={(e) => setSaveAsDefault(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                />
+                <span>Запоминать выбранную папку по умолчанию</span>
+              </label>
             </div>
 
             <button
