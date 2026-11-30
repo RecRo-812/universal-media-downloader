@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Universal Media Downloader",
   "version": "0.1.0",
-  "identifier": "com.universalmediadownloader.app",
+  "identifier": "com.universalmediadownloader.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",

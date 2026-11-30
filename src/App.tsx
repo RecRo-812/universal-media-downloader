@@ -8,9 +8,16 @@ import {
   Settings,
 } from "lucide-react";
 import { tauriApi } from "@/api/tauri";
-import { hasMissingOrInvalidComponents, useAppStore, type AppTab } from "@/store/appStore";
+import {
+  hasMissingOrInvalidComponents,
+  useAppStore,
+  type AppTab,
+} from "@/store/appStore";
 import { SetupWizardModal } from "@/components/SetupWizardModal";
 import { DownloaderView } from "@/components/DownloaderView";
+import { HistoryView } from "@/components/HistoryView";
+import { ComponentsView } from "@/components/ComponentsView";
+import { SettingsView } from "@/components/SettingsView";
 import { ErrorAlert } from "@/components/ErrorAlert";
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: typeof Download }> = [
@@ -37,6 +44,10 @@ export function App() {
 
   useEffect(() => {
     void bootstrap();
+
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
 
     const unlisteners: Array<() => void> = [];
     let disposed = false;
@@ -163,21 +174,9 @@ export function App() {
           ) : (
             <>
               {activeTab === "downloader" && <DownloaderView />}
-              {activeTab === "history" && (
-                <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-600">
-                  История загрузок загружается...
-                </div>
-              )}
-              {activeTab === "components" && (
-                <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-600">
-                  Менеджер компонентов загружается...
-                </div>
-              )}
-              {activeTab === "settings" && (
-                <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-600">
-                  Настройки загружаются...
-                </div>
-              )}
+              {activeTab === "history" && <HistoryView />}
+              {activeTab === "components" && <ComponentsView />}
+              {activeTab === "settings" && <SettingsView />}
             </>
           )}
         </div>

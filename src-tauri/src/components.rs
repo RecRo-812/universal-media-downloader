@@ -141,6 +141,31 @@ pub fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> Result<String,
         }
     }
 
+    // Format: PowerShell `Get-FileHash | Format-List` (`Hash : <64hex>`, `Path : ...\<asset_name>`)
+    let mut ps_hash: Option<String> = None;
+    let mut ps_path_matches = false;
+    let mut ps_saw_path = false;
+    for line in &non_empty_lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("Hash") && is_valid_sha256_hex(val) {
+                ps_hash = Some(val.to_ascii_lowercase());
+            } else if key.eq_ignore_ascii_case("Path") {
+                ps_saw_path = true;
+                let file_part = val.rsplit(['/', '\\']).next().unwrap_or("");
+                if file_part.eq_ignore_ascii_case(target_name) {
+                    ps_path_matches = true;
+                }
+            }
+        }
+    }
+    if let Some(hash) = ps_hash {
+        if !ps_saw_path || ps_path_matches {
+            return Ok(hash);
+        }
+    }
+
     // Single-line checksum files that only contain a 64-char hex digest.
     if non_empty_lines.len() == 1 && is_valid_sha256_hex(non_empty_lines[0]) {
         return Ok(non_empty_lines[0].to_ascii_lowercase());
@@ -722,6 +747,39 @@ where
     Ok(())
 }
 
+fn select_release_asset<'a>(
+    kind: EngineKind,
+    assets: &'a [GithubAsset],
+) -> Option<&'a GithubAsset> {
+    match kind {
+        EngineKind::YtDlp => assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("yt-dlp.exe")),
+        EngineKind::Ffmpeg => assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("ffmpeg-master-latest-win64-gpl.zip"))
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.starts_with("ffmpeg-n-")
+                        && lower.ends_with("-win64-gpl.zip")
+                        && !lower.contains("-shared")
+                })
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.starts_with("ffmpeg-")
+                        && lower.ends_with("-win64-gpl.zip")
+                        && !lower.contains("-shared")
+                })
+            }),
+        EngineKind::Deno => assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("deno-x86_64-pc-windows-msvc.zip")),
+    }
+}
+
 pub async fn install_or_update_components<F>(
     paths: &AppPaths,
     proxy: Option<&str>,
@@ -742,7 +800,7 @@ where
     };
 
     for kind in targets_to_install {
-        let (repo, asset_name, checksum_asset_name, zip_binaries): (
+        let (repo, fallback_name, checksum_asset_name, zip_binaries): (
             &str,
             &str,
             Option<&str>,
@@ -756,7 +814,7 @@ where
             ),
             EngineKind::Ffmpeg => (
                 "BtbN/FFmpeg-Builds",
-                "ffmpeg-master-latest-win64-gpl.zip",
+                "ffmpeg-win64-gpl.zip",
                 Some("checksums.sha256"),
                 Some(&["ffmpeg.exe", "ffprobe.exe"]),
             ),
@@ -776,23 +834,19 @@ where
         });
 
         let release = fetch_release_json(&client, repo).await?;
-        let asset = release
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(asset_name))
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::NetworkTls,
-                    format!(
-                        "В последнем релизе {} не найден файл {asset_name}",
-                        release.tag_name
-                    ),
-                )
-            })?;
+        let asset = select_release_asset(kind, &release.assets).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NetworkTls,
+                format!(
+                    "В последнем релизе {} не найден файл {fallback_name}",
+                    release.tag_name
+                ),
+            )
+        })?;
 
         let expected_sha =
             resolve_asset_sha256(&client, &release, asset, checksum_asset_name).await?;
-        let part_path = paths.bin_dir.join(format!("{asset_name}.part"));
+        let part_path = paths.bin_dir.join(format!("{}.part", asset.name));
 
         download_to_part(
             &client,
@@ -1039,5 +1093,42 @@ mod tests {
         assert!(!ffmpeg.valid);
         assert!(deno.installed);
         assert!(deno.valid);
+    }
+
+    #[test]
+    fn test_parse_sha256_manifest_handles_powershell_get_filehash_format() {
+        let ps_manifest = "\r\nAlgorithm : SHA256\r\nHash      : CBA84B26E0DF5AE7F74FC66B86A95B866872A86292EBD84FA1E959927EDD93BF\r\nPath      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\r\n\r\n";
+        assert_eq!(
+            parse_sha256_manifest(ps_manifest, "deno-x86_64-pc-windows-msvc.zip").unwrap(),
+            "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf"
+        );
+        assert!(parse_sha256_manifest(ps_manifest, "other.zip").is_err());
+    }
+
+    #[test]
+    fn test_select_ffmpeg_release_asset_picks_static_win64_gpl_zip() {
+        let assets = vec![
+            GithubAsset {
+                name: "ffmpeg-N-129410-g7deb6639f9-win64-gpl-shared.zip".to_string(),
+                browser_download_url: "https://example.com/shared.zip".to_string(),
+                size: Some(100),
+                digest: None,
+            },
+            GithubAsset {
+                name: "ffmpeg-N-129410-g7deb6639f9-win64-lgpl.zip".to_string(),
+                browser_download_url: "https://example.com/lgpl.zip".to_string(),
+                size: Some(100),
+                digest: None,
+            },
+            GithubAsset {
+                name: "ffmpeg-N-129410-g7deb6639f9-win64-gpl.zip".to_string(),
+                browser_download_url: "https://example.com/gpl.zip".to_string(),
+                size: Some(200),
+                digest: None,
+            },
+        ];
+
+        let selected = select_release_asset(EngineKind::Ffmpeg, &assets).unwrap();
+        assert_eq!(selected.name, "ffmpeg-N-129410-g7deb6639f9-win64-gpl.zip");
     }
 }
