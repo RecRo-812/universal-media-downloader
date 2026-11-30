@@ -44,6 +44,8 @@ export interface EngineStatus {
   valid: boolean;
   version: string | null;
   path: string;
+  system_path: string | null;
+  system_version: string | null;
 }
 
 export interface ComponentProgressEvent {
@@ -51,6 +53,7 @@ export interface ComponentProgressEvent {
   stage: string;
   downloaded_bytes: number;
   total_bytes: number | null;
+  updated_components: EngineStatus[] | null;
 }
 
 export interface NetworkCheckItem {
@@ -226,6 +229,8 @@ export const tauriApi = {
   inspectComponents: () => invoke<EngineStatus[]>("inspect_components"),
   installComponents: (targets: EngineKind[]) =>
     invoke<EngineStatus[]>("install_components", { targets }),
+  importSystemComponents: (targets: EngineKind[]) =>
+    invoke<EngineStatus[]>("import_system_components", { targets }),
   saveSettings: (settings: AppSettings) =>
     invoke<AppSettings>("save_settings", { settings }),
   testNetwork: (proxyUrl: string | null) =>

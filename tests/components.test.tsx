@@ -8,6 +8,7 @@ import { ComponentsView } from "../src/components/ComponentsView";
 import { HistoryView } from "../src/components/HistoryView";
 import { App } from "../src/App";
 import { tauriApi } from "../src/api/tauri";
+import { QueueList } from "../src/components/QueueList";
 import { SettingsView } from "../src/components/SettingsView";
 
 describe("UI components", () => {
@@ -72,6 +73,8 @@ describe("UI components", () => {
           valid: true,
           version: "2026.11.01",
           path: "C:/bin/yt-dlp.exe",
+          system_path: null,
+          system_version: null,
         },
       ],
       queue: [
@@ -178,9 +181,33 @@ describe("UI components", () => {
         compatible_mp4_default: true,
       },
       components: [
-        { kind: "yt_dlp", installed: false, valid: false, version: null, path: "C:/bin/yt-dlp.exe" },
-        { kind: "ffmpeg", installed: false, valid: false, version: null, path: "C:/bin/ffmpeg.exe" },
-        { kind: "deno", installed: false, valid: false, version: null, path: "C:/bin/deno.exe" },
+        {
+          kind: "yt_dlp",
+          installed: false,
+          valid: false,
+          version: null,
+          path: "C:/bin/yt-dlp.exe",
+          system_path: null,
+          system_version: null,
+        },
+        {
+          kind: "ffmpeg",
+          installed: false,
+          valid: false,
+          version: null,
+          path: "C:/bin/ffmpeg.exe",
+          system_path: null,
+          system_version: null,
+        },
+        {
+          kind: "deno",
+          installed: false,
+          valid: false,
+          version: null,
+          path: "C:/bin/deno.exe",
+          system_path: null,
+          system_version: null,
+        },
       ],
       queue: [],
       cookies_file_present: false,
@@ -196,5 +223,66 @@ describe("UI components", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Установить компоненты/i })).toBeInTheDocument();
     vi.restoreAllMocks();
+  });
+
+  it("QueueList shows remaining countdown timer while downloading", () => {
+    useAppStore.setState({
+      queue: [
+        {
+          id: "job-timer",
+          url: "https://youtube.com/watch?v=1",
+          title: "Downloading Video",
+          extractor: "YouTube",
+          thumbnail_url: null,
+          mode: "video_mp4",
+          quality_label: "1080p",
+          clip_range: null,
+          duration_sec: 120,
+          output_dir: "C:/Downloads",
+          status: "downloading",
+          percent: 45,
+          downloaded_bytes: 4500000,
+          total_bytes: 10000000,
+          speed_bps: 1024000,
+          eta_sec: 85,
+          file_path: null,
+          file_size_bytes: null,
+          error: null,
+          created_at: 1000,
+          finished_at: null,
+          spec: {
+            url: "https://youtube.com/watch?v=1",
+            output_dir: "C:/Downloads",
+            mode: "video_mp4",
+            max_height: 1080,
+            compatible_mp4: true,
+            clip: null,
+          },
+        },
+      ],
+    });
+
+    render(<QueueList />);
+    expect(screen.getByText("Осталось: 01:25")).toBeInTheDocument();
+  });
+
+  it("ComponentsView shows detected PC component and import button", () => {
+    useAppStore.setState({
+      components: [
+        {
+          kind: "yt_dlp",
+          installed: false,
+          valid: false,
+          version: null,
+          path: "C:/app/bin/yt-dlp.exe",
+          system_path: "C:/Python312/Scripts/yt-dlp.exe",
+          system_version: "2026.11.23",
+        },
+      ],
+    });
+
+    render(<ComponentsView />);
+    expect(screen.getByText(/Найдено на ПК \(2026\.11\.23\)/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Взять с ПК/i })).toBeInTheDocument();
   });
 });

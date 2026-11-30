@@ -106,4 +106,33 @@ describe("appStore", () => {
     useAppStore.getState().setHistory([], []);
     expect(useAppStore.getState().history).toHaveLength(0);
   });
+
+  it("does not downgrade downloading job back to queued and updates components immediately on stage done", () => {
+    const downloading = makeJob("job-1", "downloading");
+    useAppStore.setState({ queue: [downloading] });
+
+    useAppStore.getState().applyJobUpdatedEvent(makeJob("job-1", "queued"));
+    expect(useAppStore.getState().queue[0].status).toBe("downloading");
+
+    useAppStore.getState().applyComponentProgress({
+      kind: "yt_dlp",
+      stage: "done",
+      downloaded_bytes: 1000,
+      total_bytes: 1000,
+      updated_components: [
+        {
+          kind: "yt_dlp",
+          installed: true,
+          valid: true,
+          version: "2026.11.23",
+          path: "C:/bin/yt-dlp.exe",
+          system_path: null,
+          system_version: null,
+        },
+      ],
+    });
+
+    expect(useAppStore.getState().components[0].installed).toBe(true);
+    expect(useAppStore.getState().components[0].version).toBe("2026.11.23");
+  });
 });

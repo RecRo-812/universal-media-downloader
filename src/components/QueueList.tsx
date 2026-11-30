@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Clock,
@@ -7,12 +7,20 @@ import {
   Loader2,
   RotateCcw,
   Scissors,
+  Timer,
   XCircle,
   Ban,
 } from "lucide-react";
-import { normalizeAppError, tauriApi, type AppError, type JobStatus, type QueueJobSnapshot } from "@/api/tauri";
+import {
+  normalizeAppError,
+  tauriApi,
+  type AppError,
+  type JobStatus,
+  type QueueJobSnapshot,
+} from "@/api/tauri";
 import { useAppStore } from "@/store/appStore";
-import { formatBytes, formatEta, formatSpeed } from "@/utils/formatBytes";
+import { formatBytes, formatSpeed } from "@/utils/formatBytes";
+import { formatSecondsToTimecode } from "@/utils/timeRange";
 import { ErrorAlert } from "@/components/ErrorAlert";
 
 function statusMeta(status: JobStatus): {
@@ -67,6 +75,52 @@ function StatusIcon({ status }: { status: JobStatus }) {
     case "failed":
       return <XCircle className="h-3.5 w-3.5" />;
   }
+}
+
+function RemainingTimer({
+  status,
+  etaSec,
+}: {
+  status: JobStatus;
+  etaSec: number | null;
+}) {
+  const [displayEta, setDisplayEta] = useState<number | null>(etaSec);
+
+  useEffect(() => {
+    setDisplayEta(etaSec);
+  }, [etaSec]);
+
+  useEffect(() => {
+    if (status !== "downloading" || displayEta == null || displayEta <= 0) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      setDisplayEta((prev) => (prev != null && prev > 1 ? prev - 1 : prev));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [status, displayEta != null]);
+
+  if (status === "postprocessing") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
+        <Timer className="h-3.5 w-3.5" />
+        Сборка файла...
+      </span>
+    );
+  }
+
+  if (status !== "downloading") {
+    return null;
+  }
+
+  return (
+    <span className="inline-flex items-center gap-1 rounded-md bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-800 tabular-nums">
+      <Timer className="h-3.5 w-3.5" />
+      {displayEta != null
+        ? `Осталось: ${formatSecondsToTimecode(displayEta)}`
+        : "Расчёт времени..."}
+    </span>
+  );
 }
 
 export function QueueList() {
@@ -163,6 +217,7 @@ export function QueueList() {
                           {job.clip_range}
                         </span>
                       )}
+                      <RemainingTimer status={job.status} etaSec={job.eta_sec} />
                     </div>
                     <h3
                       className="text-sm font-medium text-slate-900 truncate"
@@ -226,7 +281,11 @@ export function QueueList() {
                             ? "bg-indigo-600 animate-pulse"
                             : "bg-blue-600"
                         }`}
-                        style={{ width: `${pct}%` }}
+                        style={{
+                          width: `${
+                            job.status === "postprocessing" ? 100 : Math.max(pct, 4)
+                          }%`,
+                        }}
                       />
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
@@ -243,11 +302,8 @@ export function QueueList() {
                                 : ""
                             }`}
                       </span>
-                      {job.status === "downloading" && (
-                        <span>
-                          {job.speed_bps ? formatSpeed(job.speed_bps) : ""}
-                          {job.eta_sec != null ? ` · осталось ${formatEta(job.eta_sec)}` : ""}
-                        </span>
+                      {job.status === "downloading" && job.speed_bps != null && (
+                        <span>Скорость: {formatSpeed(job.speed_bps)}</span>
                       )}
                     </div>
                   </div>

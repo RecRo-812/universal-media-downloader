@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Download,
   Globe,
+  HardDrive,
   Loader2,
   ShieldCheck,
   Wifi,
@@ -47,7 +48,7 @@ function stageLabel(stage?: string): string {
     case "extracting":
       return "Распаковка архива...";
     case "done":
-      return "Установлено и проверено";
+      return "Скачано и установлено";
     default:
       return "Ожидание...";
   }
@@ -62,6 +63,7 @@ export function SetupWizardModal() {
   const installing = useAppStore((s) => s.installingComponents);
   const saveSettings = useAppStore((s) => s.saveSettings);
   const installComponents = useAppStore((s) => s.installComponents);
+  const importSystemComponents = useAppStore((s) => s.importSystemComponents);
 
   const [proxyMode, setProxyMode] = useState<ProxyMode>("direct");
   const [proxyUrl, setProxyUrl] = useState("");
@@ -81,6 +83,9 @@ export function SetupWizardModal() {
   const missingTargets = components
     .filter((c) => !c.installed || !c.valid)
     .map((c) => c.kind);
+  const importableFromPc = components
+    .filter((c) => (!c.installed || !c.valid) && Boolean(c.system_path))
+    .map((c) => c.kind);
   const allReady = components.length > 0 && missingTargets.length === 0;
 
   const handleTestNetwork = async () => {
@@ -95,6 +100,15 @@ export function SetupWizardModal() {
       setNetResult(null);
     } finally {
       setTestingNet(false);
+    }
+  };
+
+  const handleImportFromPc = async (targets: EngineKind[]) => {
+    setError(null);
+    try {
+      await importSystemComponents(targets);
+    } catch (err) {
+      setError(normalizeAppError(err));
     }
   };
 
@@ -130,8 +144,8 @@ export function SetupWizardModal() {
               Первоначальная настройка компонентов
             </h2>
             <p className="text-sm text-slate-600 mt-1">
-              Приложению нужны 3 внешних движка. Они скачиваются напрямую с GitHub, проверяются по
-              SHA-256 и не требуют установки Python или программ вручную.
+              Приложению нужны 3 внешних движка. Их можно подхватить с вашего ПК (если они уже
+              установлены) или скачать с GitHub с проверкой SHA-256.
             </p>
           </div>
           {!installing && (
@@ -147,6 +161,32 @@ export function SetupWizardModal() {
         </div>
 
         <div className="overflow-y-auto px-6 py-5 space-y-5">
+          {/* Detected on PC banner */}
+          {importableFromPc.length > 0 && (
+            <section className="rounded-xl border border-emerald-200 bg-emerald-50/80 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <HardDrive className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" />
+                <div className="text-xs text-emerald-950">
+                  <div className="font-semibold">
+                    Найдены уже установленные на ПК компоненты ({importableFromPc.length})
+                  </div>
+                  <div className="text-emerald-800 mt-0.5">
+                    Можно скопировать их в папку приложения мгновенно — без повторного скачивания с GitHub.
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={installing}
+                onClick={() => void handleImportFromPc(importableFromPc)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50 shrink-0 transition-colors"
+              >
+                <HardDrive className="h-3.5 w-3.5" />
+                Подхватить с ПК (0 МБ)
+              </button>
+            </section>
+          )}
+
           {/* Step 1: Proxy for downloading engines */}
           <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -242,8 +282,8 @@ export function SetupWizardModal() {
             {components.map((item) => {
               const meta = ENGINE_LABELS[item.kind];
               const prog = componentProgress[item.kind];
-              const isReady = item.installed && item.valid;
-              const isCorrupted = item.installed && !item.valid;
+              const isReady = (item.installed && item.valid) || prog?.stage === "done";
+              const isCorrupted = !isReady && item.installed && !item.valid;
               const pct =
                 prog?.total_bytes && prog.total_bytes > 0
                   ? Math.min(100, Math.round((prog.downloaded_bytes / prog.total_bytes) * 100))
@@ -267,9 +307,25 @@ export function SetupWizardModal() {
                         )}
                       </div>
                       <p className="text-xs text-slate-500 mt-0.5">{meta.subtitle}</p>
+                      {!isReady && item.system_path && (
+                        <p className="text-[11px] text-emerald-700 mt-1 truncate">
+                          Найден на ПК{item.system_version ? ` (${item.system_version})` : ""}: {item.system_path}
+                        </p>
+                      )}
                     </div>
 
-                    <div className="shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!isReady && item.system_path && (
+                        <button
+                          type="button"
+                          disabled={installing}
+                          onClick={() => void handleImportFromPc([item.kind])}
+                          className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                        >
+                          Взять с ПК
+                        </button>
+                      )}
+
                       {isReady ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700">
                           <CheckCircle2 className="h-3.5 w-3.5" />
@@ -309,7 +365,9 @@ export function SetupWizardModal() {
                           }`}
                           style={{
                             width:
-                              prog.stage === "done" || prog.stage === "verifying" || prog.stage === "extracting"
+                              prog.stage === "done" ||
+                              prog.stage === "verifying" ||
+                              prog.stage === "extracting"
                                 ? "100%"
                                 : `${pct ?? 20}%`,
                           }}
@@ -328,7 +386,7 @@ export function SetupWizardModal() {
         <div className="flex items-center justify-between gap-3 border-t border-slate-100 bg-slate-50/70 px-6 py-4">
           <div className="flex items-center gap-1.5 text-xs text-slate-500">
             <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
-            <span>Проверка SHA-256 перед запуском</span>
+            <span>Проверка SHA-256 при скачивании с GitHub</span>
           </div>
 
           <div className="flex items-center gap-2.5">
@@ -356,7 +414,9 @@ export function SetupWizardModal() {
                 ) : (
                   <>
                     <Download className="h-4 w-4" />
-                    Установить компоненты
+                    {missingTargets.length < components.length
+                      ? `Скачать недостающие (${missingTargets.length})`
+                      : "Установить компоненты"}
                   </>
                 )}
               </button>

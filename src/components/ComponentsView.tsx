@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  HardDrive,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -45,6 +46,7 @@ export function ComponentsView() {
   const queue = useAppStore((s) => s.queue);
   const refreshComponents = useAppStore((s) => s.refreshComponents);
   const installComponents = useAppStore((s) => s.installComponents);
+  const importSystemComponents = useAppStore((s) => s.importSystemComponents);
 
   const [error, setError] = useState<AppError | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -57,6 +59,9 @@ export function ComponentsView() {
   ).length;
 
   const updateBlocked = activeDownloads > 0 || installing;
+  const pcMissing = components
+    .filter((c) => (!c.installed || !c.valid) && Boolean(c.system_path))
+    .map((c) => c.kind);
 
   const handleUpdate = async (targets: EngineKind[], label: string) => {
     setError(null);
@@ -64,6 +69,17 @@ export function ComponentsView() {
     try {
       await installComponents(targets);
       setStatusMessage(`${label} успешно установлено и проверено по SHA-256.`);
+    } catch (err) {
+      setError(normalizeAppError(err));
+    }
+  };
+
+  const handleImportFromPc = async (targets: EngineKind[], label: string) => {
+    setError(null);
+    setStatusMessage(null);
+    try {
+      await importSystemComponents(targets);
+      setStatusMessage(`${label} успешно перенесено с вашего ПК в папку приложения.`);
     } catch (err) {
       setError(normalizeAppError(err));
     }
@@ -77,11 +93,11 @@ export function ComponentsView() {
             Внешние компоненты
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Все движки хранятся изолированно в папке пользователя и проверяются по SHA-256
+            Приложение проверяет движки у себя в папке и на ПК; при загрузке с GitHub выполняется проверка SHA-256
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={installing}
@@ -91,6 +107,18 @@ export function ComponentsView() {
             <RefreshCw className="h-3.5 w-3.5" />
             Проверить статус
           </button>
+
+          {pcMissing.length > 0 && (
+            <button
+              type="button"
+              disabled={updateBlocked}
+              onClick={() => void handleImportFromPc(pcMissing, "Найденные на ПК компоненты")}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+            >
+              <HardDrive className="h-3.5 w-3.5" />
+              Подхватить с ПК ({pcMissing.length})
+            </button>
+          )}
 
           <button
             type="button"
@@ -139,9 +167,9 @@ export function ComponentsView() {
       <div className="space-y-3">
         {components.map((item) => {
           const info = ENGINE_DETAILS[item.kind];
-          const isReady = item.installed && item.valid;
-          const isCorrupted = item.installed && !item.valid;
           const prog = componentProgress[item.kind];
+          const isReady = (item.installed && item.valid) || prog?.stage === "done";
+          const isCorrupted = !isReady && item.installed && !item.valid;
           const pct =
             prog?.total_bytes && prog.total_bytes > 0
               ? Math.min(100, Math.round((prog.downloaded_bytes / prog.total_bytes) * 100))
@@ -184,17 +212,40 @@ export function ComponentsView() {
                   <p className="text-[11px] text-slate-400 truncate" title={item.path}>
                     Путь: {item.path}
                   </p>
+                  {item.system_path && (
+                    <p
+                      className="text-[11px] text-emerald-700 truncate"
+                      title={item.system_path}
+                    >
+                      Найдено на ПК{item.system_version ? ` (${item.system_version})` : ""}:{" "}
+                      {item.system_path}
+                    </p>
+                  )}
                 </div>
 
-                <button
-                  type="button"
-                  disabled={updateBlocked}
-                  onClick={() => void handleUpdate([item.kind], info.name)}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 shrink-0 transition-colors"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  {isReady ? "Обновить" : "Установить"}
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {item.system_path && !isReady && (
+                    <button
+                      type="button"
+                      disabled={updateBlocked}
+                      onClick={() => void handleImportFromPc([item.kind], info.name)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 transition-colors"
+                    >
+                      <HardDrive className="h-3.5 w-3.5" />
+                      Взять с ПК
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={updateBlocked}
+                    onClick={() => void handleUpdate([item.kind], info.name)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    {isReady ? "Обновить" : "Скачать"}
+                  </button>
+                </div>
               </div>
 
               {prog && installing && (
@@ -209,7 +260,7 @@ export function ComponentsView() {
                             ? "Проверка SHA-256..."
                             : prog.stage === "extracting"
                               ? "Распаковка..."
-                              : "Готово"}
+                              : "Скачано и установлено"}
                     </span>
                     <span>
                       {prog.total_bytes
@@ -221,7 +272,9 @@ export function ComponentsView() {
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-blue-600 transition-all duration-150"
+                      className={`h-full rounded-full transition-all duration-150 ${
+                        prog.stage === "done" ? "bg-emerald-600" : "bg-blue-600"
+                      }`}
                       style={{
                         width:
                           prog.stage === "done" ||

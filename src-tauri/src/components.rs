@@ -51,6 +51,8 @@ pub struct EngineStatus {
     pub valid: bool,
     pub version: Option<String>,
     pub path: PathBuf,
+    pub system_path: Option<PathBuf>,
+    pub system_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +61,7 @@ pub struct ComponentProgressEvent {
     pub stage: String,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
+    pub updated_components: Option<Vec<EngineStatus>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,8 +451,245 @@ fn save_versions_manifest(paths: &AppPaths, manifest: &VersionsManifest) -> Resu
     Ok(())
 }
 
+fn exe_names_for_kind(kind: EngineKind) -> &'static [&'static str] {
+    match kind {
+        EngineKind::YtDlp => &["yt-dlp.exe"],
+        EngineKind::Ffmpeg => &["ffmpeg.exe", "ffprobe.exe"],
+        EngineKind::Deno => &["deno.exe"],
+    }
+}
+
+fn collect_system_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+
+    if let Some(local_app) = dirs::data_local_dir() {
+        dirs.push(local_app.join("Microsoft").join("WinGet").join("Links"));
+
+        let winget_pkgs = local_app.join("Microsoft").join("WinGet").join("Packages");
+        if let Ok(pkg_entries) = fs::read_dir(&winget_pkgs) {
+            for pkg in pkg_entries.flatten() {
+                let p = pkg.path();
+                if p.is_dir() {
+                    dirs.push(p.clone());
+                    if let Ok(sub_entries) = fs::read_dir(&p) {
+                        for sub in sub_entries.flatten() {
+                            let sp = sub.path();
+                            if sp.is_dir() {
+                                dirs.push(sp.clone());
+                                dirs.push(sp.join("bin"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let py_root = local_app.join("Programs").join("Python");
+        if let Ok(py_entries) = fs::read_dir(&py_root) {
+            for py in py_entries.flatten() {
+                let sp = py.path().join("Scripts");
+                if sp.is_dir() {
+                    dirs.push(sp);
+                }
+            }
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join("scoop").join("shims"));
+    }
+    dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
+
+    dirs
+}
+
+pub fn find_binary_in_dirs(
+    kind: EngineKind,
+    search_dirs: &[PathBuf],
+    exclude_dir: &Path,
+) -> Option<PathBuf> {
+    let required = exe_names_for_kind(kind);
+    let primary_name = required[0];
+
+    for dir in search_dirs {
+        if dir == exclude_dir {
+            continue;
+        }
+        let all_valid = required
+            .iter()
+            .all(|exe| is_valid_windows_exe(&dir.join(exe)));
+        if all_valid {
+            return Some(dir.join(primary_name));
+        }
+    }
+
+    None
+}
+
+fn probe_binary_version(kind: EngineKind, exe_path: &Path) -> Option<String> {
+    if !is_valid_windows_exe(exe_path) {
+        return None;
+    }
+
+    let arg = match kind {
+        EngineKind::YtDlp => "--version",
+        EngineKind::Ffmpeg => "-version",
+        EngineKind::Deno => "--version",
+    };
+
+    let mut cmd = std::process::Command::new(exe_path);
+    cmd.arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first_line = text.lines().next()?.trim();
+
+    match kind {
+        EngineKind::YtDlp => (!first_line.is_empty()).then(|| first_line.to_string()),
+        EngineKind::Ffmpeg => first_line
+            .strip_prefix("ffmpeg version ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(ToString::to_string),
+        EngineKind::Deno => first_line
+            .strip_prefix("deno ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(|v| format!("v{v}")),
+    }
+}
+
+pub fn import_binaries_from_sources(
+    paths: &AppPaths,
+    sources: Vec<(EngineKind, PathBuf, Option<String>)>,
+) -> Result<(), AppError> {
+    paths.ensure_dirs()?;
+    let mut manifest = load_versions_manifest(paths);
+
+    for (kind, primary_src, detected_version) in sources {
+        let Some(src_dir) = primary_src.parent() else {
+            return Err(AppError::new(
+                ErrorCode::DiskError,
+                "Некорректный путь к найденному компоненту",
+            ));
+        };
+
+        let required = exe_names_for_kind(kind);
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+        for name in required {
+            let src_file = src_dir.join(name);
+            if !is_valid_windows_exe(&src_file) {
+                for (p, _) in &staged {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(AppError::new(
+                    ErrorCode::MissingComponents,
+                    format!("Найденный на ПК файл {name} повреждён или отсутствует"),
+                ));
+            }
+            let part_path = paths.bin_dir.join(format!("{name}.copy.part"));
+            let target_path = paths.bin_dir.join(name);
+            fs::copy(&src_file, &part_path).map_err(|err| {
+                for (p, _) in &staged {
+                    let _ = fs::remove_file(p);
+                }
+                let _ = fs::remove_file(&part_path);
+                AppError::new(
+                    ErrorCode::DiskError,
+                    format!("Не удалось скопировать {name} в папку приложения"),
+                )
+                .with_detail(err.to_string())
+            })?;
+            staged.push((part_path, target_path));
+        }
+
+        for (part_path, target_path) in staged {
+            fs::rename(&part_path, &target_path).map_err(|err| {
+                let _ = fs::remove_file(&part_path);
+                AppError::new(
+                    ErrorCode::DiskError,
+                    "Не удалось сохранить скопированный компонент (возможно, файл сейчас используется)",
+                )
+                .with_detail(err.to_string())
+            })?;
+        }
+
+        let tag = detected_version
+            .or_else(|| probe_binary_version(kind, &paths.bin_dir.join(required[0])))
+            .unwrap_or_else(|| "установлен с ПК".to_string());
+
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        manifest.engines.insert(
+            kind.key().to_string(),
+            InstalledVersionRecord {
+                tag,
+                updated_at: now_ts,
+                sha256: "imported-from-pc".to_string(),
+            },
+        );
+    }
+
+    save_versions_manifest(paths, &manifest)
+}
+
+pub async fn import_system_components(
+    paths: &AppPaths,
+    targets: Vec<EngineKind>,
+) -> Result<Vec<EngineStatus>, AppError> {
+    let search_dirs = collect_system_search_dirs();
+    let targets_list = if targets.is_empty() {
+        EngineKind::all().to_vec()
+    } else {
+        targets
+    };
+
+    let mut to_import = Vec::new();
+    for kind in targets_list {
+        if let Some(src_path) = find_binary_in_dirs(kind, &search_dirs, &paths.bin_dir) {
+            let ver = probe_binary_version(kind, &src_path);
+            to_import.push((kind, src_path, ver));
+        }
+    }
+
+    if to_import.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::MissingComponents,
+            "Подходящие компоненты не найдены на этом ПК",
+        ));
+    }
+
+    let paths_clone = paths.clone();
+    tokio::task::spawn_blocking(move || import_binaries_from_sources(&paths_clone, to_import))
+        .await
+        .map_err(|err| {
+            AppError::new(ErrorCode::Internal, "Ошибка фонового копирования компонентов")
+                .with_detail(err.to_string())
+        })??;
+
+    Ok(inspect_components(paths).await)
+}
+
 pub async fn inspect_components(paths: &AppPaths) -> Vec<EngineStatus> {
     let manifest = load_versions_manifest(paths);
+    let search_dirs = collect_system_search_dirs();
 
     EngineKind::all()
         .into_iter()
@@ -477,9 +717,15 @@ pub async fn inspect_components(paths: &AppPaths) -> Vec<EngineStatus> {
                     .engines
                     .get(kind.key())
                     .map(|rec| rec.tag.clone())
+                    .or_else(|| probe_binary_version(kind, &primary_path))
             } else {
                 None
             };
+
+            let system_path = find_binary_in_dirs(kind, &search_dirs, &paths.bin_dir);
+            let system_version = system_path
+                .as_deref()
+                .and_then(|p| probe_binary_version(kind, p));
 
             EngineStatus {
                 kind,
@@ -487,6 +733,8 @@ pub async fn inspect_components(paths: &AppPaths) -> Vec<EngineStatus> {
                 valid,
                 version,
                 path: primary_path,
+                system_path,
+                system_version,
             }
         })
         .collect()
@@ -677,6 +925,7 @@ where
         stage: "downloading".to_string(),
         downloaded_bytes: 0,
         total_bytes,
+        updated_components: None,
     });
 
     let mut file = tokio::fs::File::create(part_path).await.map_err(|err| {
@@ -710,6 +959,7 @@ where
                         stage: "downloading".to_string(),
                         downloaded_bytes: downloaded,
                         total_bytes,
+                        updated_components: None,
                     });
                 }
             }
@@ -742,6 +992,7 @@ where
         stage: "verifying".to_string(),
         downloaded_bytes: downloaded,
         total_bytes,
+        updated_components: None,
     });
 
     Ok(())
@@ -831,6 +1082,7 @@ where
             stage: "checking".to_string(),
             downloaded_bytes: 0,
             total_bytes: None,
+            updated_components: None,
         });
 
         let release = fetch_release_json(&client, repo).await?;
@@ -868,6 +1120,7 @@ where
                 stage: "extracting".to_string(),
                 downloaded_bytes: asset.size.unwrap_or(0),
                 total_bytes: asset.size,
+                updated_components: None,
             });
             let extract_res = extract_zip_binaries(&part_path, wanted, &paths.bin_dir);
             let _ = fs::remove_file(&part_path);
@@ -890,11 +1143,13 @@ where
         );
         save_versions_manifest(paths, &manifest)?;
 
+        let refreshed = inspect_components(paths).await;
         on_progress(ComponentProgressEvent {
             kind,
             stage: "done".to_string(),
             downloaded_bytes: asset.size.unwrap_or(0),
             total_bytes: asset.size,
+            updated_components: Some(refreshed),
         });
     }
 
@@ -1130,5 +1385,47 @@ mod tests {
 
         let selected = select_release_asset(EngineKind::Ffmpeg, &assets).unwrap();
         assert_eq!(selected.name, "ffmpeg-N-129410-g7deb6639f9-win64-gpl.zip");
+    }
+
+    #[tokio::test]
+    async fn test_detect_system_binaries_and_import_to_bin_dir() {
+        let dir = TempDir::new().unwrap();
+        let sys_dir = dir.path().join("system_tools");
+        fs::create_dir_all(&sys_dir).unwrap();
+
+        let mut fake_mz = vec![b'M', b'Z'];
+        fake_mz.resize(2048, 0);
+        fs::write(sys_dir.join("yt-dlp.exe"), &fake_mz).unwrap();
+        fs::write(sys_dir.join("ffmpeg.exe"), &fake_mz).unwrap();
+        fs::write(sys_dir.join("ffprobe.exe"), &fake_mz).unwrap();
+
+        let paths = AppPaths::from_roots(
+            dir.path().join("local"),
+            dir.path().join("roaming"),
+            dir.path().join("downloads"),
+        );
+        paths.ensure_dirs().unwrap();
+
+        let found_yt = find_binary_in_dirs(EngineKind::YtDlp, &[sys_dir.clone()], &paths.bin_dir);
+        let found_ff = find_binary_in_dirs(EngineKind::Ffmpeg, &[sys_dir.clone()], &paths.bin_dir);
+        assert_eq!(found_yt, Some(sys_dir.join("yt-dlp.exe")));
+        assert_eq!(found_ff, Some(sys_dir.join("ffmpeg.exe")));
+
+        import_binaries_from_sources(
+            &paths,
+            vec![
+                (EngineKind::YtDlp, sys_dir.join("yt-dlp.exe"), Some("2026.11.23".to_string())),
+                (EngineKind::Ffmpeg, sys_dir.join("ffmpeg.exe"), Some("9.1".to_string())),
+            ],
+        )
+        .unwrap();
+
+        let statuses = inspect_components(&paths).await;
+        let yt = statuses.iter().find(|s| s.kind == EngineKind::YtDlp).unwrap();
+        let ff = statuses.iter().find(|s| s.kind == EngineKind::Ffmpeg).unwrap();
+        assert!(yt.installed && yt.valid);
+        assert_eq!(yt.version.as_deref(), Some("2026.11.23"));
+        assert!(ff.installed && ff.valid);
+        assert!(paths.ffprobe_exe().is_file());
     }
 }

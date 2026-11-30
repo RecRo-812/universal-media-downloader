@@ -47,6 +47,7 @@ interface AppStoreState {
   bootstrap: () => Promise<void>;
   refreshComponents: () => Promise<void>;
   installComponents: (targets: EngineKind[]) => Promise<EngineStatus[]>;
+  importSystemComponents: (targets: EngineKind[]) => Promise<EngineStatus[]>;
   saveSettings: (next: AppSettings) => Promise<AppSettings>;
   setCookiesFilePresent: (present: boolean) => void;
   enqueueDownload: (req: EnqueueRequest) => Promise<QueueJobSnapshot>;
@@ -147,6 +148,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  importSystemComponents: async (targets) => {
+    set({ installingComponents: true });
+    try {
+      const updated = await tauriApi.importSystemComponents(targets);
+      set({
+        components: updated,
+        installingComponents: false,
+        setupWizardOpen: hasMissingOrInvalidComponents(updated),
+      });
+      return updated;
+    } catch (err) {
+      set({ installingComponents: false });
+      throw normalizeAppError(err);
+    }
+  },
+
   saveSettings: async (next) => {
     const saved = await tauriApi.saveSettings(next);
     set({ settings: saved });
@@ -231,6 +248,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (idx === -1) {
         return { queue: [snapshot, ...state.queue] };
       }
+      const existing = state.queue[idx];
+      // Prevent stale "queued" IPC reply from overwriting a job that already started.
+      if (snapshot.status === "queued" && existing.status !== "queued") {
+        return state;
+      }
       const nextQueue = [...state.queue];
       nextQueue[idx] = snapshot;
       return { queue: nextQueue };
@@ -243,6 +265,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         ...state.componentProgress,
         [event.kind]: event,
       },
+      components: event.updated_components ?? state.components,
     }));
   },
 

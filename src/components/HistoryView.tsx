@@ -220,7 +220,8 @@ export function HistoryView() {
         <div className="space-y-3">
           {history.map((entry) => {
             const isSuccess = entry.status === "completed";
-            const fileMissing = isSuccess && !entry.file_exists;
+            const missingPath = isSuccess && !entry.file_path;
+            const fileMissing = isSuccess && Boolean(entry.file_path) && !entry.file_exists;
 
             return (
               <article
@@ -270,6 +271,12 @@ export function HistoryView() {
                         <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
                           <AlertTriangle className="h-3 w-3" />
                           Файл перемещён или удалён
+                        </span>
+                      )}
+                      {missingPath && (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                          <AlertTriangle className="h-3 w-3" />
+                          Путь файла не зафиксирован
                         </span>
                       )}
                     </div>

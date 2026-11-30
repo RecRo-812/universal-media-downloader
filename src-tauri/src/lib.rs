@@ -65,6 +65,7 @@ pub fn run() {
             commands::get_bootstrap_state,
             commands::inspect_components,
             commands::install_components,
+            commands::import_system_components,
             commands::save_settings,
             commands::test_network,
             commands::import_cookies_file,

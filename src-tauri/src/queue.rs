@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
@@ -144,12 +144,21 @@ pub fn parse_ytdlp_progress_line(line: &str) -> Option<ParsedProgressLine> {
             .and_then(|x| x.as_u64())
             .or_else(|| v.get("total_bytes_estimate").and_then(|x| x.as_u64()));
         let speed_bps = v.get("speed").and_then(|x| x.as_f64());
-        let eta_sec = v.get("eta").and_then(|x| x.as_u64()).or_else(|| {
-            v.get("eta")
-                .and_then(|x| x.as_f64())
-                .filter(|f| f.is_finite() && *f >= 0.0)
-                .map(|f| f.round() as u64)
-        });
+        let computed_eta = v
+            .get("eta")
+            .and_then(|x| x.as_u64())
+            .or_else(|| {
+                v.get("eta")
+                    .and_then(|x| x.as_f64())
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f.round() as u64)
+            })
+            .or_else(|| match (downloaded_bytes, total_bytes, speed_bps) {
+                (Some(dl), Some(tot), Some(spd)) if tot > dl && spd > 0.0 => {
+                    Some(((tot - dl) as f64 / spd).round() as u64)
+                }
+                _ => None,
+            });
 
         let percent = match (downloaded_bytes, total_bytes) {
             (Some(dl), Some(tot)) if tot > 0 => {
@@ -164,7 +173,7 @@ pub fn parse_ytdlp_progress_line(line: &str) -> Option<ParsedProgressLine> {
             downloaded_bytes,
             total_bytes,
             speed_bps,
-            eta_sec,
+            eta_sec: computed_eta,
         });
     }
 
@@ -192,6 +201,82 @@ pub fn parse_final_filepath_line(line: &str) -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(raw_path))
     }
+}
+
+pub fn read_final_path_from_meta_file(meta_path: &Path) -> Option<PathBuf> {
+    let content = fs::read_to_string(meta_path).ok()?;
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .next_back()
+        .map(PathBuf::from)
+}
+
+fn find_recent_output_file(output_dir: &Path, started_at: SystemTime) -> Option<PathBuf> {
+    let threshold = started_at
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(started_at);
+    let entries = fs::read_dir(output_dir).ok()?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "mp4" | "mp3" | "m4a" | "mkv" | "webm") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified >= threshold {
+            match &best {
+                None => best = Some((modified, path)),
+                Some((prev_t, _)) if modified > *prev_t => best = Some((modified, path)),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+async fn stream_lossy_lines<R, F>(reader: R, mut on_line: F)
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(String),
+{
+    let mut buf_reader = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        match buf_reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                on_line(line);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+async fn read_lossy_lines<R: AsyncRead + Unpin>(reader: R) -> Vec<String> {
+    let mut lines = Vec::new();
+    stream_lossy_lines(reader, |line| lines.push(line)).await;
+    lines
 }
 
 pub fn cleanup_temp_artifacts(dir: &Path, job_marker: &str) {
@@ -290,20 +375,29 @@ fn default_ytdlp_runner(ctx: JobExecutionContext) -> RunnerFuture {
             }
         };
 
+        let final_meta_file = job_temp_dir.join("final_path.txt");
+
         // Inject progress/output/isolated-temp flags right before `-- <url>`.
+        // Note: `--print` implies `--quiet` in yt-dlp, so `--progress` is mandatory.
         let insert_pos = args.len().saturating_sub(2);
         let extra = vec![
             "--newline".to_string(),
+            "--progress".to_string(),
             "--progress-template".to_string(),
             "download:DL_PROG:%(progress)j".to_string(),
             "--progress-template".to_string(),
             "postprocess:PP_PROG:%(progress)j".to_string(),
             "--print".to_string(),
             "after_move:FINAL_PATH:%(filepath)s".to_string(),
+            "--print-to-file".to_string(),
+            "after_move:%(filepath)s".to_string(),
+            final_meta_file.to_string_lossy().into_owned(),
             "--paths".to_string(),
             format!("temp:{}", job_temp_dir.display()),
         ];
         args.splice(insert_pos..insert_pos, extra);
+
+        let job_started_at = SystemTime::now();
 
         let mut proc = match spawn_hidden_process(&ytdlp_exe, &args) {
             Ok(p) => p,
@@ -327,38 +421,50 @@ fn default_ytdlp_runner(ctx: JobExecutionContext) -> RunnerFuture {
         let stdout = proc.take_stdout();
         let stderr = proc.take_stderr();
         let final_path_slot: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
-        let final_path_writer = final_path_slot.clone();
-        let progress_cb = ctx.on_progress.clone();
+        let final_path_out = final_path_slot.clone();
+        let progress_out = ctx.on_progress.clone();
+        let progress_err = ctx.on_progress.clone();
 
         let stdout_task = tokio::spawn(async move {
             if let Some(out) = stdout {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                stream_lossy_lines(out, |line| {
                     if let Some(fp) = parse_final_filepath_line(&line) {
-                        if let Ok(mut guard) = final_path_writer.lock() {
+                        if let Ok(mut guard) = final_path_out.lock() {
                             *guard = Some(fp);
                         }
-                        continue;
+                        return;
                     }
                     if let Some(parsed) = parse_ytdlp_progress_line(&line) {
-                        progress_cb(parsed);
+                        progress_out(parsed);
                     }
-                }
+                })
+                .await;
             }
         });
 
+        let final_path_err = final_path_slot.clone();
         let stderr_task = tokio::spawn(async move {
             let mut collected = String::new();
             if let Some(err_stream) = stderr {
-                let mut lines = BufReader::new(err_stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                stream_lossy_lines(err_stream, |line| {
+                    if let Some(fp) = parse_final_filepath_line(&line) {
+                        if let Ok(mut guard) = final_path_err.lock() {
+                            *guard = Some(fp);
+                        }
+                        return;
+                    }
+                    if let Some(parsed) = parse_ytdlp_progress_line(&line) {
+                        progress_err(parsed);
+                        return;
+                    }
                     if collected.len() < 32 * 1024 {
                         if !collected.is_empty() {
                             collected.push('\n');
                         }
                         collected.push_str(&line);
                     }
-                }
+                })
+                .await;
             }
             collected
         });
@@ -376,11 +482,21 @@ fn default_ytdlp_runner(ctx: JobExecutionContext) -> RunnerFuture {
             return JobExecutionOutcome::Cancelled;
         }
 
+        // Read UTF-8 final_path.txt BEFORE wiping job_temp_dir.
+        let meta_file_path = read_final_path_from_meta_file(&final_meta_file);
         cleanup_job_temp_dir(&job_temp_dir);
 
         match wait_res {
             Ok(status) if status.success() => {
-                let file_path = final_path_slot.lock().ok().and_then(|g| g.clone());
+                let stdout_path = final_path_slot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|p| p.is_file());
+                let file_path = meta_file_path
+                    .filter(|p| p.is_file())
+                    .or(stdout_path)
+                    .or_else(|| find_recent_output_file(&ctx.spec.output_dir, job_started_at));
                 let file_size_bytes = file_path
                     .as_ref()
                     .and_then(|p| fs::metadata(p).ok())
@@ -982,5 +1098,42 @@ mod tests {
         );
         let settings = AppSettings::default_for_paths(&paths);
         let _manager = DownloadQueueManager::new(paths, settings, Arc::new(|_| {}));
+    }
+
+    #[tokio::test]
+    async fn test_read_lossy_lines_survives_cp1251_bytes_and_captures_final_path() {
+        // Simulate yt-dlp on Russian Windows emitting CP1251 bytes followed by DL_PROG and FINAL_PATH
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"WARNING: \xd2\xe5\xf1\xf2 CP1251 line\r\n");
+        raw.extend_from_slice(
+            b"DL_PROG:{\"status\":\"downloading\",\"downloaded_bytes\":500,\"total_bytes\":1000,\"speed\":250.0,\"eta\":null}\r\n",
+        );
+        raw.extend_from_slice(b"FINAL_PATH:C:\\Downloads\\Video.mp4\r\n");
+
+        let lines = read_lossy_lines(std::io::Cursor::new(raw)).await;
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            parse_final_filepath_line(&lines[2]),
+            Some(PathBuf::from("C:\\Downloads\\Video.mp4"))
+        );
+
+        match parse_ytdlp_progress_line(&lines[1]).unwrap() {
+            ParsedProgressLine::Download { eta_sec, .. } => {
+                assert_eq!(eta_sec, Some(2));
+            }
+            _ => panic!("expected Download"),
+        }
+    }
+
+    #[test]
+    fn test_read_final_path_from_meta_file_reads_utf8_cyrillic_path() {
+        let dir = TempDir::new().unwrap();
+        let meta = dir.path().join("final_path.txt");
+        let expected = dir
+            .path()
+            .join("Бесплатная модель Nvidia [ndnDOE98WY8].mp4");
+        fs::write(&meta, format!("{}\r\n", expected.display())).unwrap();
+
+        assert_eq!(read_final_path_from_meta_file(&meta), Some(expected));
     }
 }

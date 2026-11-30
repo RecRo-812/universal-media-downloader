@@ -1,6 +1,6 @@
 use crate::components::{
-    check_network_connectivity, install_or_update_components, EngineKind, EngineStatus,
-    NetworkDiagnosticsResult,
+    check_network_connectivity, import_system_components as import_pc_components,
+    install_or_update_components, EngineKind, EngineStatus, NetworkDiagnosticsResult,
 };
 use crate::error::{classify_ytdlp_stderr, AppError, ErrorCode};
 use crate::history::{HistoryEntry, HistoryQuery, HistoryStore};
@@ -122,6 +122,22 @@ pub async fn install_components(
         let _ = app.emit("components://progress", &ev);
     })
     .await
+}
+
+#[tauri::command]
+pub async fn import_system_components(
+    state: State<'_, AppState>,
+    targets: Vec<EngineKind>,
+) -> Result<Vec<EngineStatus>, AppError> {
+    if state.queue.active_count().await > 0 {
+        return Err(AppError::new(
+            ErrorCode::ActiveDownloads,
+            "Нельзя заменять компоненты во время активных загрузок",
+        )
+        .with_hint("Дождитесь завершения загрузок или отмените их на вкладке «Загрузчик»"));
+    }
+
+    import_pc_components(&state.paths, targets).await
 }
 
 #[tauri::command]
