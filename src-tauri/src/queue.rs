@@ -1,0 +1,963 @@
+use crate::error::{classify_ytdlp_stderr, AppError, ErrorCode};
+use crate::paths::AppPaths;
+use crate::process::{spawn_hidden_process, ProcessKillHandle};
+use crate::settings::AppSettings;
+use crate::ytdlp_cmd::{
+    build_download_args, format_clip_display_range, validate_clip_range, validate_http_url,
+    DownloadJobSpec, OutputMode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{Mutex, Notify};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Downloading,
+    Postprocessing,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            JobStatus::Queued | JobStatus::Downloading | JobStatus::Postprocessing
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressUpdate {
+    pub job_id: String,
+    pub status: JobStatus,
+    pub percent: f32,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: Option<f64>,
+    pub eta_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ParsedProgressLine {
+    Download {
+        percent: Option<f32>,
+        downloaded_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+        speed_bps: Option<f64>,
+        eta_sec: Option<u64>,
+    },
+    Postprocess {
+        status: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueueJobSnapshot {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub extractor: String,
+    pub thumbnail_url: Option<String>,
+    pub mode: OutputMode,
+    pub quality_label: String,
+    pub clip_range: Option<String>,
+    pub duration_sec: Option<u64>,
+    pub output_dir: PathBuf,
+    pub status: JobStatus,
+    pub percent: f32,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: Option<f64>,
+    pub eta_sec: Option<u64>,
+    pub file_path: Option<PathBuf>,
+    pub file_size_bytes: Option<u64>,
+    pub error: Option<AppError>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub spec: DownloadJobSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnqueueRequest {
+    pub title: String,
+    pub extractor: String,
+    pub thumbnail_url: Option<String>,
+    pub quality_label: String,
+    pub duration_sec: Option<u64>,
+    pub spec: DownloadJobSpec,
+}
+
+#[derive(Debug, Clone)]
+pub enum QueueEvent {
+    Progress(ProgressUpdate),
+    JobUpdated(QueueJobSnapshot),
+}
+
+pub enum JobExecutionOutcome {
+    Completed {
+        file_path: Option<PathBuf>,
+        file_size_bytes: Option<u64>,
+    },
+    Failed(AppError),
+    Cancelled,
+}
+
+pub struct JobExecutionContext {
+    pub job_id: String,
+    pub paths: AppPaths,
+    pub settings: AppSettings,
+    pub spec: DownloadJobSpec,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub kill_slot: Arc<StdMutex<Option<ProcessKillHandle>>>,
+    pub on_progress: Arc<dyn Fn(ParsedProgressLine) + Send + Sync>,
+}
+
+pub type RunnerFuture = Pin<Box<dyn Future<Output = JobExecutionOutcome> + Send>>;
+pub type JobRunner = Arc<dyn Fn(JobExecutionContext) -> RunnerFuture + Send + Sync>;
+
+pub fn parse_ytdlp_progress_line(line: &str) -> Option<ParsedProgressLine> {
+    let trimmed = line.trim();
+
+    if let Some(json_str) = trimmed
+        .strip_prefix("DL_PROG:")
+        .or_else(|| trimmed.strip_prefix("download:"))
+    {
+        let v: Value = serde_json::from_str(json_str.trim()).ok()?;
+        let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        let downloaded_bytes = v.get("downloaded_bytes").and_then(|x| x.as_u64());
+        let total_bytes = v
+            .get("total_bytes")
+            .and_then(|x| x.as_u64())
+            .or_else(|| v.get("total_bytes_estimate").and_then(|x| x.as_u64()));
+        let speed_bps = v.get("speed").and_then(|x| x.as_f64());
+        let eta_sec = v.get("eta").and_then(|x| x.as_u64()).or_else(|| {
+            v.get("eta")
+                .and_then(|x| x.as_f64())
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f.round() as u64)
+        });
+
+        let percent = match (downloaded_bytes, total_bytes) {
+            (Some(dl), Some(tot)) if tot > 0 => {
+                Some(((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0) as f32)
+            }
+            _ if status == "finished" => Some(100.0),
+            _ => None,
+        };
+
+        return Some(ParsedProgressLine::Download {
+            percent,
+            downloaded_bytes,
+            total_bytes,
+            speed_bps,
+            eta_sec,
+        });
+    }
+
+    if let Some(json_str) = trimmed
+        .strip_prefix("PP_PROG:")
+        .or_else(|| trimmed.strip_prefix("postprocess:"))
+    {
+        let v: Value = serde_json::from_str(json_str.trim()).ok()?;
+        let status = v
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("started")
+            .to_string();
+        return Some(ParsedProgressLine::Postprocess { status });
+    }
+
+    None
+}
+
+pub fn parse_final_filepath_line(line: &str) -> Option<PathBuf> {
+    let trimmed = line.trim();
+    let raw_path = trimmed.strip_prefix("FINAL_PATH:")?.trim();
+    if raw_path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw_path))
+    }
+}
+
+pub fn cleanup_temp_artifacts(dir: &Path, job_marker: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(job_marker)
+            && (name.ends_with(".part")
+                || name.ends_with(".ytdl")
+                || name.contains(".part-Frag"))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub fn cleanup_job_temp_dir(temp_dir: &Path) {
+    if !temp_dir.exists() {
+        return;
+    }
+    for attempt in 0..5 {
+        if fs::remove_dir_all(temp_dir).is_ok() {
+            return;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+    }
+}
+
+fn now_unix_sec() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn default_ytdlp_runner(ctx: JobExecutionContext) -> RunnerFuture {
+    Box::pin(async move {
+        let ytdlp_exe = ctx.paths.ytdlp_exe();
+        if !ytdlp_exe.exists() {
+            return JobExecutionOutcome::Failed(
+                AppError::new(
+                    ErrorCode::MissingComponents,
+                    "Не найден движок yt-dlp.exe",
+                )
+                .with_hint("Откройте «Компоненты» и установите недостающие движки"),
+            );
+        }
+
+        if let Err(err) = fs::create_dir_all(&ctx.spec.output_dir) {
+            return JobExecutionOutcome::Failed(
+                AppError::new(
+                    ErrorCode::DiskError,
+                    "Не удалось создать папку для сохранения файла",
+                )
+                .with_detail(err.to_string()),
+            );
+        }
+
+        let job_temp_dir = ctx.paths.job_temp_dir(&ctx.job_id);
+        if let Err(err) = fs::create_dir_all(&job_temp_dir) {
+            return JobExecutionOutcome::Failed(
+                AppError::new(
+                    ErrorCode::DiskError,
+                    "Не удалось создать временную папку загрузки",
+                )
+                .with_detail(err.to_string()),
+            );
+        }
+
+        let mut args = match build_download_args(&ctx.paths, &ctx.settings, &ctx.spec) {
+            Ok(a) => a,
+            Err(err) => {
+                cleanup_job_temp_dir(&job_temp_dir);
+                return JobExecutionOutcome::Failed(err);
+            }
+        };
+
+        // Inject progress/output/isolated-temp flags right before `-- <url>`.
+        let insert_pos = args.len().saturating_sub(2);
+        let extra = vec![
+            "--newline".to_string(),
+            "--progress-template".to_string(),
+            "download:DL_PROG:%(progress)j".to_string(),
+            "--progress-template".to_string(),
+            "postprocess:PP_PROG:%(progress)j".to_string(),
+            "--print".to_string(),
+            "after_move:FINAL_PATH:%(filepath)s".to_string(),
+            "--paths".to_string(),
+            format!("temp:{}", job_temp_dir.display()),
+        ];
+        args.splice(insert_pos..insert_pos, extra);
+
+        let mut proc = match spawn_hidden_process(&ytdlp_exe, &args) {
+            Ok(p) => p,
+            Err(err) => {
+                cleanup_job_temp_dir(&job_temp_dir);
+                return JobExecutionOutcome::Failed(err);
+            }
+        };
+
+        let kill_handle = proc.kill_handle();
+        if let Ok(mut guard) = ctx.kill_slot.lock() {
+            *guard = Some(kill_handle.clone());
+        }
+
+        if ctx.cancel_flag.load(Ordering::Acquire) {
+            proc.kill_tree().await;
+            cleanup_job_temp_dir(&job_temp_dir);
+            return JobExecutionOutcome::Cancelled;
+        }
+
+        let stdout = proc.take_stdout();
+        let stderr = proc.take_stderr();
+        let final_path_slot: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
+        let final_path_writer = final_path_slot.clone();
+        let progress_cb = ctx.on_progress.clone();
+
+        let stdout_task = tokio::spawn(async move {
+            if let Some(out) = stdout {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(fp) = parse_final_filepath_line(&line) {
+                        if let Ok(mut guard) = final_path_writer.lock() {
+                            *guard = Some(fp);
+                        }
+                        continue;
+                    }
+                    if let Some(parsed) = parse_ytdlp_progress_line(&line) {
+                        progress_cb(parsed);
+                    }
+                }
+            }
+        });
+
+        let stderr_task = tokio::spawn(async move {
+            let mut collected = String::new();
+            if let Some(err_stream) = stderr {
+                let mut lines = BufReader::new(err_stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if collected.len() < 32 * 1024 {
+                        if !collected.is_empty() {
+                            collected.push('\n');
+                        }
+                        collected.push_str(&line);
+                    }
+                }
+            }
+            collected
+        });
+
+        let wait_res = proc.wait().await;
+        let _ = stdout_task.await;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+
+        if let Ok(mut guard) = ctx.kill_slot.lock() {
+            *guard = None;
+        }
+
+        if ctx.cancel_flag.load(Ordering::Acquire) {
+            cleanup_job_temp_dir(&job_temp_dir);
+            return JobExecutionOutcome::Cancelled;
+        }
+
+        cleanup_job_temp_dir(&job_temp_dir);
+
+        match wait_res {
+            Ok(status) if status.success() => {
+                let file_path = final_path_slot.lock().ok().and_then(|g| g.clone());
+                let file_size_bytes = file_path
+                    .as_ref()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .map(|m| m.len());
+                JobExecutionOutcome::Completed {
+                    file_path,
+                    file_size_bytes,
+                }
+            }
+            Ok(_) => JobExecutionOutcome::Failed(classify_ytdlp_stderr(&stderr_text)),
+            Err(err) => JobExecutionOutcome::Failed(err),
+        }
+    })
+}
+
+struct ManagedJobEntry {
+    snapshot: QueueJobSnapshot,
+    cancel_flag: Arc<AtomicBool>,
+    kill_slot: Arc<StdMutex<Option<ProcessKillHandle>>>,
+}
+
+struct QueueState {
+    paths: AppPaths,
+    settings: AppSettings,
+    jobs: HashMap<String, ManagedJobEntry>,
+    order: Vec<String>,
+    pending: VecDeque<String>,
+    running_count: usize,
+}
+
+pub struct DownloadQueueManager {
+    state: Arc<Mutex<QueueState>>,
+    notify: Arc<Notify>,
+    event_cb: Arc<dyn Fn(QueueEvent) + Send + Sync>,
+    runner: JobRunner,
+}
+
+impl DownloadQueueManager {
+    pub fn new(
+        paths: AppPaths,
+        settings: AppSettings,
+        event_cb: Arc<dyn Fn(QueueEvent) + Send + Sync>,
+    ) -> Self {
+        Self::with_runner(paths, settings, event_cb, Arc::new(default_ytdlp_runner))
+    }
+
+    pub fn with_runner(
+        paths: AppPaths,
+        settings: AppSettings,
+        event_cb: Arc<dyn Fn(QueueEvent) + Send + Sync>,
+        runner: JobRunner,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(QueueState {
+            paths,
+            settings,
+            jobs: HashMap::new(),
+            order: Vec::new(),
+            pending: VecDeque::new(),
+            running_count: 0,
+        }));
+        let notify = Arc::new(Notify::new());
+
+        let manager = Self {
+            state,
+            notify,
+            event_cb,
+            runner,
+        };
+        manager.start_scheduler();
+        manager
+    }
+
+    fn start_scheduler(&self) {
+        let state = self.state.clone();
+        let notify = self.notify.clone();
+        let event_cb = self.event_cb.clone();
+        let runner = self.runner.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let mut to_launch: Vec<(
+                    String,
+                    AppPaths,
+                    AppSettings,
+                    DownloadJobSpec,
+                    Arc<AtomicBool>,
+                    Arc<StdMutex<Option<ProcessKillHandle>>>,
+                    QueueJobSnapshot,
+                )> = Vec::new();
+
+                {
+                    let mut guard = state.lock().await;
+                    let limit = guard.settings.max_concurrent_downloads.clamp(1, 4) as usize;
+                    while guard.running_count < limit {
+                        let Some(next_id) = guard.pending.pop_front() else {
+                            break;
+                        };
+                        let paths = guard.paths.clone();
+                        let settings = guard.settings.clone();
+                        let Some(entry) = guard.jobs.get_mut(&next_id) else {
+                            continue;
+                        };
+                        if entry.snapshot.status != JobStatus::Queued {
+                            continue;
+                        }
+                        entry.snapshot.status = JobStatus::Downloading;
+                        let snap = entry.snapshot.clone();
+                        let spec = snap.spec.clone();
+                        let cancel_flag = entry.cancel_flag.clone();
+                        let kill_slot = entry.kill_slot.clone();
+                        guard.running_count += 1;
+                        to_launch.push((
+                            next_id,
+                            paths,
+                            settings,
+                            spec,
+                            cancel_flag,
+                            kill_slot,
+                            snap,
+                        ));
+                    }
+                }
+
+                for (job_id, paths, settings, spec, cancel_flag, kill_slot, snap) in to_launch {
+                    event_cb(QueueEvent::JobUpdated(snap));
+
+                    let state_ref = state.clone();
+                    let notify_ref = notify.clone();
+                    let cb_ref = event_cb.clone();
+                    let runner_ref = runner.clone();
+                    let job_id_for_prog = job_id.clone();
+
+                    tokio::spawn(async move {
+                        let state_prog = state_ref.clone();
+                        let cb_prog = cb_ref.clone();
+
+                        let on_progress: Arc<dyn Fn(ParsedProgressLine) + Send + Sync> =
+                            Arc::new(move |parsed| {
+                                let state_inner = state_prog.clone();
+                                let cb_inner = cb_prog.clone();
+                                let jid = job_id_for_prog.clone();
+                                tokio::spawn(async move {
+                                    let mut guard = state_inner.lock().await;
+                                    let Some(entry) = guard.jobs.get_mut(&jid) else {
+                                        return;
+                                    };
+                                    if !entry.snapshot.status.is_active() {
+                                        return;
+                                    }
+
+                                    let mut changed_status = false;
+                                    match parsed {
+                                        ParsedProgressLine::Download {
+                                            percent,
+                                            downloaded_bytes,
+                                            total_bytes,
+                                            speed_bps,
+                                            eta_sec,
+                                        } => {
+                                            entry.snapshot.status = JobStatus::Downloading;
+                                            if let Some(p) = percent {
+                                                entry.snapshot.percent = p;
+                                            }
+                                            if downloaded_bytes.is_some() {
+                                                entry.snapshot.downloaded_bytes = downloaded_bytes;
+                                            }
+                                            if total_bytes.is_some() {
+                                                entry.snapshot.total_bytes = total_bytes;
+                                            }
+                                            entry.snapshot.speed_bps = speed_bps;
+                                            entry.snapshot.eta_sec = eta_sec;
+                                        }
+                                        ParsedProgressLine::Postprocess { status } => {
+                                            if status != "finished"
+                                                && entry.snapshot.status != JobStatus::Postprocessing
+                                            {
+                                                entry.snapshot.status = JobStatus::Postprocessing;
+                                                entry.snapshot.percent = 100.0;
+                                                entry.snapshot.speed_bps = None;
+                                                entry.snapshot.eta_sec = None;
+                                                changed_status = true;
+                                            }
+                                        }
+                                    }
+
+                                    let prog = ProgressUpdate {
+                                        job_id: jid,
+                                        status: entry.snapshot.status,
+                                        percent: entry.snapshot.percent,
+                                        downloaded_bytes: entry.snapshot.downloaded_bytes,
+                                        total_bytes: entry.snapshot.total_bytes,
+                                        speed_bps: entry.snapshot.speed_bps,
+                                        eta_sec: entry.snapshot.eta_sec,
+                                    };
+                                    let snap_opt = if changed_status {
+                                        Some(entry.snapshot.clone())
+                                    } else {
+                                        None
+                                    };
+                                    drop(guard);
+
+                                    cb_inner(QueueEvent::Progress(prog));
+                                    if let Some(snap) = snap_opt {
+                                        cb_inner(QueueEvent::JobUpdated(snap));
+                                    }
+                                });
+                            });
+
+                        let outcome = runner_ref(JobExecutionContext {
+                            job_id: job_id.clone(),
+                            paths,
+                            settings,
+                            spec,
+                            cancel_flag,
+                            kill_slot,
+                            on_progress,
+                        })
+                        .await;
+
+                        let updated_snap = {
+                            let mut guard = state_ref.lock().await;
+                            guard.running_count = guard.running_count.saturating_sub(1);
+                            let snap = if let Some(entry) = guard.jobs.get_mut(&job_id) {
+                                entry.snapshot.finished_at = Some(now_unix_sec());
+                                entry.snapshot.speed_bps = None;
+                                entry.snapshot.eta_sec = None;
+                                match outcome {
+                                    JobExecutionOutcome::Completed {
+                                        file_path,
+                                        file_size_bytes,
+                                    } => {
+                                        entry.snapshot.status = JobStatus::Completed;
+                                        entry.snapshot.percent = 100.0;
+                                        entry.snapshot.file_path = file_path;
+                                        entry.snapshot.file_size_bytes = file_size_bytes;
+                                        entry.snapshot.error = None;
+                                    }
+                                    JobExecutionOutcome::Failed(err) => {
+                                        entry.snapshot.status = JobStatus::Failed;
+                                        entry.snapshot.error = Some(err);
+                                    }
+                                    JobExecutionOutcome::Cancelled => {
+                                        entry.snapshot.status = JobStatus::Cancelled;
+                                        entry.snapshot.error = None;
+                                    }
+                                }
+                                Some(entry.snapshot.clone())
+                            } else {
+                                None
+                            };
+                            snap
+                        };
+
+                        if let Some(snap) = updated_snap {
+                            cb_ref(QueueEvent::JobUpdated(snap));
+                        }
+                        notify_ref.notify_one();
+                    });
+                }
+
+                notify.notified().await;
+            }
+        });
+    }
+
+    pub async fn update_settings(&self, settings: AppSettings) {
+        let mut guard = self.state.lock().await;
+        guard.settings = settings;
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    pub async fn enqueue(&self, req: EnqueueRequest) -> Result<QueueJobSnapshot, AppError> {
+        let safe_url = validate_http_url(&req.spec.url)?;
+        let clip_range = if let Some(ref clip) = req.spec.clip {
+            validate_clip_range(clip, req.duration_sec)?;
+            Some(format_clip_display_range(clip)?)
+        } else {
+            None
+        };
+
+        let mut spec = req.spec;
+        spec.url = safe_url.clone();
+
+        let id = Uuid::new_v4().to_string();
+        let snapshot = QueueJobSnapshot {
+            id: id.clone(),
+            url: safe_url,
+            title: req.title,
+            extractor: req.extractor,
+            thumbnail_url: req.thumbnail_url,
+            mode: spec.mode,
+            quality_label: req.quality_label,
+            clip_range,
+            duration_sec: req.duration_sec,
+            output_dir: spec.output_dir.clone(),
+            status: JobStatus::Queued,
+            percent: 0.0,
+            downloaded_bytes: None,
+            total_bytes: None,
+            speed_bps: None,
+            eta_sec: None,
+            file_path: None,
+            file_size_bytes: None,
+            error: None,
+            created_at: now_unix_sec(),
+            finished_at: None,
+            spec,
+        };
+
+        let entry = ManagedJobEntry {
+            snapshot: snapshot.clone(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            kill_slot: Arc::new(StdMutex::new(None)),
+        };
+
+        {
+            let mut guard = self.state.lock().await;
+            guard.jobs.insert(id.clone(), entry);
+            guard.order.push(id.clone());
+            guard.pending.push_back(id);
+        }
+
+        (self.event_cb)(QueueEvent::JobUpdated(snapshot.clone()));
+        self.notify.notify_one();
+
+        Ok(snapshot)
+    }
+
+    pub async fn cancel(&self, job_id: &str) -> Result<QueueJobSnapshot, AppError> {
+        let (snapshot, kill_handle_opt, was_queued) = {
+            let mut guard = self.state.lock().await;
+            let was_queued = guard
+                .jobs
+                .get(job_id)
+                .is_some_and(|e| e.snapshot.status == JobStatus::Queued);
+            if was_queued {
+                guard.pending.retain(|id| id != job_id);
+            }
+
+            let Some(entry) = guard.jobs.get_mut(job_id) else {
+                return Err(AppError::new(
+                    ErrorCode::Internal,
+                    "Задача загрузки не найдена в очереди",
+                ));
+            };
+
+            entry.cancel_flag.store(true, Ordering::Release);
+            let kill_handle = entry.kill_slot.lock().ok().and_then(|g| g.clone());
+
+            if was_queued {
+                entry.snapshot.status = JobStatus::Cancelled;
+                entry.snapshot.finished_at = Some(now_unix_sec());
+            }
+
+            (entry.snapshot.clone(), kill_handle, was_queued)
+        };
+
+        if let Some(kh) = kill_handle_opt {
+            kh.kill_tree();
+        }
+
+        if was_queued {
+            (self.event_cb)(QueueEvent::JobUpdated(snapshot.clone()));
+            self.notify.notify_one();
+        }
+
+        Ok(snapshot)
+    }
+
+    pub async fn retry(&self, job_id: &str) -> Result<QueueJobSnapshot, AppError> {
+        let snapshot = {
+            let mut guard = self.state.lock().await;
+            let Some(entry) = guard.jobs.get_mut(job_id) else {
+                return Err(AppError::new(
+                    ErrorCode::Internal,
+                    "Задача загрузки не найдена",
+                ));
+            };
+            if entry.snapshot.status.is_active() {
+                return Err(AppError::new(
+                    ErrorCode::ActiveDownloads,
+                    "Нельзя повторить активную загрузку",
+                ));
+            }
+
+            entry.cancel_flag.store(false, Ordering::Release);
+            if let Ok(mut ks) = entry.kill_slot.lock() {
+                *ks = None;
+            }
+            entry.snapshot.status = JobStatus::Queued;
+            entry.snapshot.percent = 0.0;
+            entry.snapshot.downloaded_bytes = None;
+            entry.snapshot.total_bytes = None;
+            entry.snapshot.speed_bps = None;
+            entry.snapshot.eta_sec = None;
+            entry.snapshot.file_path = None;
+            entry.snapshot.file_size_bytes = None;
+            entry.snapshot.error = None;
+            entry.snapshot.finished_at = None;
+            let snap = entry.snapshot.clone();
+            guard.pending.push_back(job_id.to_string());
+            snap
+        };
+
+        (self.event_cb)(QueueEvent::JobUpdated(snapshot.clone()));
+        self.notify.notify_one();
+        Ok(snapshot)
+    }
+
+    pub async fn list_jobs(&self) -> Vec<QueueJobSnapshot> {
+        let guard = self.state.lock().await;
+        guard
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| guard.jobs.get(id).map(|e| e.snapshot.clone()))
+            .collect()
+    }
+
+    pub async fn active_count(&self) -> usize {
+        let guard = self.state.lock().await;
+        guard
+            .jobs
+            .values()
+            .filter(|e| e.snapshot.status.is_active())
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_parse_ytdlp_progress_line_parses_downloading_and_postprocess_json() {
+        let line1 = r#"download:{"status":"downloading","downloaded_bytes":1048576,"total_bytes":10485760,"speed":524288.0,"eta":17}"#;
+        match parse_ytdlp_progress_line(line1).unwrap() {
+            ParsedProgressLine::Download {
+                percent,
+                downloaded_bytes,
+                total_bytes,
+                speed_bps,
+                eta_sec,
+            } => {
+                assert!((percent.unwrap() - 10.0).abs() < 0.05);
+                assert_eq!(downloaded_bytes, Some(1048576));
+                assert_eq!(total_bytes, Some(10485760));
+                assert_eq!(speed_bps, Some(524288.0));
+                assert_eq!(eta_sec, Some(17));
+            }
+            _ => panic!("expected Download"),
+        }
+
+        let line2 = r#"DL_PROG:{"status":"downloading","downloaded_bytes":500,"total_bytes":null,"total_bytes_estimate":1000,"speed":100.0,"eta":5}"#;
+        match parse_ytdlp_progress_line(line2).unwrap() {
+            ParsedProgressLine::Download {
+                percent,
+                total_bytes,
+                ..
+            } => {
+                assert!((percent.unwrap() - 50.0).abs() < 0.05);
+                assert_eq!(total_bytes, Some(1000));
+            }
+            _ => panic!("expected Download"),
+        }
+
+        let pp = r#"PP_PROG:{"status":"started","postprocessor":"Merger"}"#;
+        match parse_ytdlp_progress_line(pp).unwrap() {
+            ParsedProgressLine::Postprocess { status } => {
+                assert_eq!(status, "started");
+            }
+            _ => panic!("expected Postprocess"),
+        }
+    }
+
+    #[test]
+    fn test_parse_ytdlp_progress_line_ignores_non_progress_stdout() {
+        assert!(parse_ytdlp_progress_line("[youtube] Extracting URL").is_none());
+        assert!(parse_ytdlp_progress_line("FINAL_PATH:C:/Downloads/video.mp4").is_none());
+        assert_eq!(
+            parse_final_filepath_line("FINAL_PATH:C:/Downloads/video.mp4"),
+            Some(PathBuf::from("C:/Downloads/video.mp4"))
+        );
+    }
+
+    #[test]
+    fn test_cleanup_temp_files_removes_part_and_ytdl_only_for_job_prefix() {
+        let dir = TempDir::new().unwrap();
+        let job_a_part = dir.path().join("job-a_video.mp4.part");
+        let job_a_ytdl = dir.path().join("job-a_video.mp4.ytdl");
+        let job_b_part = dir.path().join("job-b_other.mp4.part");
+        let finished_mp4 = dir.path().join("job-a_final.mp4");
+
+        fs::write(&job_a_part, b"part").unwrap();
+        fs::write(&job_a_ytdl, b"ytdl").unwrap();
+        fs::write(&job_b_part, b"keep-b").unwrap();
+        fs::write(&finished_mp4, b"keep-final").unwrap();
+
+        cleanup_temp_artifacts(dir.path(), "job-a");
+
+        assert!(!job_a_part.exists());
+        assert!(!job_a_ytdl.exists());
+        assert!(job_b_part.exists());
+        assert!(finished_mp4.exists());
+    }
+
+    #[tokio::test]
+    async fn test_queue_respects_concurrency_limit_and_cancels_queued_job_immediately() {
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths::from_roots(
+            dir.path().join("local"),
+            dir.path().join("roaming"),
+            dir.path().join("downloads"),
+        );
+        let mut settings = AppSettings::default_for_paths(&paths);
+        settings.max_concurrent_downloads = 1;
+
+        let started_titles: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let release_notify = Arc::new(Notify::new());
+
+        let started_clone = started_titles.clone();
+        let release_clone = release_notify.clone();
+        let runner: JobRunner = Arc::new(move |ctx| {
+            let started = started_clone.clone();
+            let release = release_clone.clone();
+            Box::pin(async move {
+                started.lock().unwrap().push(ctx.job_id.clone());
+                loop {
+                    if ctx.cancel_flag.load(Ordering::Acquire) {
+                        return JobExecutionOutcome::Cancelled;
+                    }
+                    tokio::select! {
+                        _ = release.notified() => {
+                            return JobExecutionOutcome::Completed {
+                                file_path: Some(ctx.spec.output_dir.join("done.mp4")),
+                                file_size_bytes: Some(1024),
+                            };
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                    }
+                }
+            })
+        });
+
+        let manager = DownloadQueueManager::with_runner(
+            paths,
+            settings,
+            Arc::new(|_| {}),
+            runner,
+        );
+
+        let make_req = |title: &str| EnqueueRequest {
+            title: title.to_string(),
+            extractor: "YouTube".to_string(),
+            thumbnail_url: None,
+            quality_label: "1080p".to_string(),
+            duration_sec: Some(60),
+            spec: DownloadJobSpec {
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                output_dir: dir.path().join("downloads"),
+                mode: OutputMode::VideoMp4,
+                max_height: Some(1080),
+                compatible_mp4: true,
+                clip: None,
+            },
+        };
+
+        let job1 = manager.enqueue(make_req("Job 1")).await.unwrap();
+        let job2 = manager.enqueue(make_req("Job 2")).await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(started_titles.lock().unwrap().as_slice(), &[job1.id.clone()]);
+
+        let cancelled = manager.cancel(&job2.id).await.unwrap();
+        assert_eq!(cancelled.status, JobStatus::Cancelled);
+
+        release_notify.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let jobs = manager.list_jobs().await;
+        let j1 = jobs.iter().find(|j| j.id == job1.id).unwrap();
+        let j2 = jobs.iter().find(|j| j.id == job2.id).unwrap();
+        assert_eq!(j1.status, JobStatus::Completed);
+        assert_eq!(j2.status, JobStatus::Cancelled);
+        assert_eq!(started_titles.lock().unwrap().len(), 1);
+        assert_eq!(manager.active_count().await, 0);
+    }
+}

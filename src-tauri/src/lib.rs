@@ -1,6 +1,8 @@
 pub mod components;
 pub mod error;
 pub mod paths;
+pub mod process;
+pub mod queue;
 pub mod settings;
 pub mod ytdlp_cmd;
 
