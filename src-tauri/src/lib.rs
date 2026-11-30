@@ -1,5 +1,6 @@
 pub mod components;
 pub mod error;
+pub mod history;
 pub mod paths;
 pub mod process;
 pub mod queue;
