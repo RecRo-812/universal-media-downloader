@@ -2,6 +2,7 @@ pub mod components;
 pub mod error;
 pub mod paths;
 pub mod settings;
+pub mod ytdlp_cmd;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
