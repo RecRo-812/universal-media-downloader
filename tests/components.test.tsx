@@ -6,6 +6,8 @@ import { ErrorAlert } from "../src/components/ErrorAlert";
 import { TimeRangePicker } from "../src/components/TimeRangePicker";
 import { ComponentsView } from "../src/components/ComponentsView";
 import { HistoryView } from "../src/components/HistoryView";
+import { App } from "../src/App";
+import { tauriApi } from "../src/api/tauri";
 import { SettingsView } from "../src/components/SettingsView";
 
 describe("UI components", () => {
@@ -162,5 +164,37 @@ describe("UI components", () => {
     expect(
       screen.getByText(/Chromium-браузеры \(Chrome, Edge, Brave\) могут блокировать/i),
     ).toBeInTheDocument();
+  });
+
+  it("App bootstraps and opens SetupWizardModal when components are missing", async () => {
+    vi.spyOn(tauriApi, "getBootstrapState").mockResolvedValue({
+      settings: {
+        download_dir: "C:/Downloads",
+        proxy_mode: "direct",
+        proxy_url: null,
+        cookie_mode: "none",
+        cookie_browser: "firefox",
+        max_concurrent_downloads: 2,
+        compatible_mp4_default: true,
+      },
+      components: [
+        { kind: "yt_dlp", installed: false, valid: false, version: null, path: "C:/bin/yt-dlp.exe" },
+        { kind: "ffmpeg", installed: false, valid: false, version: null, path: "C:/bin/ffmpeg.exe" },
+        { kind: "deno", installed: false, valid: false, version: null, path: "C:/bin/deno.exe" },
+      ],
+      queue: [],
+      cookies_file_present: false,
+      paths: { bin_dir: "C:/bin", data_dir: "C:/data", log_dir: "C:/logs" },
+    });
+    vi.spyOn(tauriApi, "queryHistory").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listHistoryExtractors").mockResolvedValue([]);
+
+    render(<App />);
+
+    expect(
+      await screen.findByText("Первоначальная настройка компонентов"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Установить компоненты/i })).toBeInTheDocument();
+    vi.restoreAllMocks();
   });
 });

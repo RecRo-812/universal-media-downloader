@@ -230,6 +230,17 @@ pub fn cleanup_job_temp_dir(temp_dir: &Path) {
     }
 }
 
+fn spawn_task<F>(fut: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        tauri::async_runtime::spawn(fut);
+    }
+}
+
 fn now_unix_sec() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -448,7 +459,7 @@ impl DownloadQueueManager {
         let event_cb = self.event_cb.clone();
         let runner = self.runner.clone();
 
-        tokio::spawn(async move {
+        spawn_task(async move {
             loop {
                 let mut to_launch: Vec<(
                     String,
@@ -502,7 +513,7 @@ impl DownloadQueueManager {
                     let runner_ref = runner.clone();
                     let job_id_for_prog = job_id.clone();
 
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let state_prog = state_ref.clone();
                         let cb_prog = cb_ref.clone();
 
@@ -511,7 +522,7 @@ impl DownloadQueueManager {
                                 let state_inner = state_prog.clone();
                                 let cb_inner = cb_prog.clone();
                                 let jid = job_id_for_prog.clone();
-                                tokio::spawn(async move {
+                                spawn_task(async move {
                                     let mut guard = state_inner.lock().await;
                                     let Some(entry) = guard.jobs.get_mut(&jid) else {
                                         return;
@@ -959,5 +970,17 @@ mod tests {
         assert_eq!(j2.status, JobStatus::Cancelled);
         assert_eq!(started_titles.lock().unwrap().len(), 1);
         assert_eq!(manager.active_count().await, 0);
+    }
+
+    #[test]
+    fn test_queue_manager_initializes_outside_tokio_context() {
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths::from_roots(
+            dir.path().join("local"),
+            dir.path().join("roaming"),
+            dir.path().join("downloads"),
+        );
+        let settings = AppSettings::default_for_paths(&paths);
+        let _manager = DownloadQueueManager::new(paths, settings, Arc::new(|_| {}));
     }
 }
