@@ -295,7 +295,8 @@ export function QueueList() {
                           : `${pct}%${
                               job.downloaded_bytes != null
                                 ? ` · ${formatBytes(job.downloaded_bytes)}${
-                                    job.total_bytes != null
+                                    job.total_bytes != null &&
+                                    job.total_bytes >= job.downloaded_bytes
                                       ? ` / ${formatBytes(job.total_bytes)}`
                                       : ""
                                   }`

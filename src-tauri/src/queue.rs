@@ -139,39 +139,102 @@ pub fn parse_ytdlp_progress_line(line: &str) -> Option<ParsedProgressLine> {
         let v: Value = serde_json::from_str(json_str.trim()).ok()?;
         let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
         let downloaded_bytes = v.get("downloaded_bytes").and_then(|x| x.as_u64());
-        let total_bytes = v
+        let raw_total = v
             .get("total_bytes")
             .and_then(|x| x.as_u64())
             .or_else(|| v.get("total_bytes_estimate").and_then(|x| x.as_u64()));
-        let speed_bps = v.get("speed").and_then(|x| x.as_f64());
-        let computed_eta = v
-            .get("eta")
-            .and_then(|x| x.as_u64())
+        let speed_bps = v
+            .get("speed")
+            .and_then(|x| x.as_f64())
+            .filter(|s| s.is_finite() && *s >= 0.0);
+
+        let raw_eta = v.get("eta").and_then(|x| x.as_u64()).or_else(|| {
+            v.get("eta")
+                .and_then(|x| x.as_f64())
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f.round() as u64)
+        });
+
+        let ytdlp_percent = v
+            .get("_percent")
+            .and_then(|x| x.as_f64())
+            .filter(|p| p.is_finite() && *p >= 0.0 && *p <= 100.0)
             .or_else(|| {
-                v.get("eta")
-                    .and_then(|x| x.as_f64())
-                    .filter(|f| f.is_finite() && *f >= 0.0)
-                    .map(|f| f.round() as u64)
+                let idx = v.get("fragment_index").and_then(|x| x.as_f64())?;
+                let count = v.get("fragment_count").and_then(|x| x.as_f64())?;
+                if count > 0.0 && idx >= 0.0 {
+                    Some(((idx / count) * 100.0).clamp(0.0, 100.0))
+                } else {
+                    None
+                }
+            });
+
+        // Reject bogus/stale total_bytes (e.g. 1024-byte init segment) smaller than downloaded
+        // or equal to downloaded while yt-dlp still reports positive ETA.
+        let consistent_reported_total = raw_total.filter(|&tot| {
+            if tot == 0 {
+                return false;
+            }
+            if let Some(dl) = downloaded_bytes {
+                if tot < dl {
+                    return false;
+                }
+                if status == "downloading" && tot == dl && raw_eta.is_some_and(|e| e > 0) {
+                    return false;
+                }
+            }
+            if status == "downloading" && ytdlp_percent.is_some_and(|p| p < 98.0) {
+                if let Some(dl) = downloaded_bytes {
+                    if (dl as f64 / tot as f64) > 0.99 {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+
+        let computed_eta = raw_eta.or_else(|| match (downloaded_bytes, consistent_reported_total, speed_bps) {
+            (Some(dl), Some(tot), Some(spd)) if tot > dl && spd > 0.0 => {
+                Some(((tot - dl) as f64 / spd).round() as u64)
+            }
+            _ => None,
+        });
+
+        let effective_total = consistent_reported_total
+            .or_else(|| match (downloaded_bytes, ytdlp_percent) {
+                (Some(dl), Some(p)) if dl > 0 && p > 0.5 && p < 100.0 => {
+                    Some(((dl as f64) / (p / 100.0)).round() as u64)
+                }
+                _ => None,
             })
-            .or_else(|| match (downloaded_bytes, total_bytes, speed_bps) {
-                (Some(dl), Some(tot), Some(spd)) if tot > dl && spd > 0.0 => {
-                    Some(((tot - dl) as f64 / spd).round() as u64)
+            .or_else(|| match (downloaded_bytes, computed_eta, speed_bps) {
+                (Some(dl), Some(eta), Some(spd)) if eta > 0 && spd > 0.0 => {
+                    Some(dl.saturating_add(((eta as f64) * spd).round() as u64))
                 }
                 _ => None,
             });
 
-        let percent = match (downloaded_bytes, total_bytes) {
-            (Some(dl), Some(tot)) if tot > 0 => {
-                Some(((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0) as f32)
+        let percent = if status == "finished" {
+            Some(100.0)
+        } else if let Some(p) = ytdlp_percent.filter(|&p| {
+            !(status == "downloading" && p >= 99.9 && computed_eta.is_some_and(|e| e > 0))
+        }) {
+            Some(p as f32)
+        } else {
+            match (downloaded_bytes, effective_total) {
+                (Some(dl), Some(tot)) if tot > 0 => {
+                    let raw = (dl as f64 / tot as f64) * 100.0;
+                    let cap = if status == "downloading" { 99.9 } else { 100.0 };
+                    Some(raw.clamp(0.0, cap) as f32)
+                }
+                _ => None,
             }
-            _ if status == "finished" => Some(100.0),
-            _ => None,
         };
 
         return Some(ParsedProgressLine::Download {
             percent,
             downloaded_bytes,
-            total_bytes,
+            total_bytes: effective_total,
             speed_bps,
             eta_sec: computed_eta,
         });
@@ -665,6 +728,13 @@ impl DownloadQueueManager {
                                             }
                                             if total_bytes.is_some() {
                                                 entry.snapshot.total_bytes = total_bytes;
+                                            } else if entry.snapshot.total_bytes.is_some_and(|old| {
+                                                entry
+                                                    .snapshot
+                                                    .downloaded_bytes
+                                                    .is_some_and(|dl| old < dl)
+                                            }) {
+                                                entry.snapshot.total_bytes = None;
                                             }
                                             entry.snapshot.speed_bps = speed_bps;
                                             entry.snapshot.eta_sec = eta_sec;
@@ -972,6 +1042,39 @@ mod tests {
                 assert_eq!(status, "started");
             }
             _ => panic!("expected Postprocess"),
+        }
+
+        // Regression: fragmented stream emits tiny bogus total_bytes (1024) while downloaded is 340 MB
+        let bogus_total = r#"DL_PROG:{"status":"downloading","downloaded_bytes":356600000,"total_bytes":1024,"speed":318259.0,"eta":655,"_percent":62.5}"#;
+        match parse_ytdlp_progress_line(bogus_total).unwrap() {
+            ParsedProgressLine::Download {
+                percent,
+                downloaded_bytes,
+                total_bytes,
+                eta_sec,
+                ..
+            } => {
+                assert_eq!(downloaded_bytes, Some(356_600_000));
+                assert_eq!(eta_sec, Some(655));
+                assert!(percent.unwrap() < 99.0);
+                assert!((percent.unwrap() - 62.5).abs() < 0.1);
+                assert!(total_bytes.is_none_or(|t| t >= 356_600_000));
+            }
+            _ => panic!("expected Download"),
+        }
+
+        // Regression: bogus total_bytes without _percent estimates from eta * speed instead of showing 1.0 KB / 100%
+        let bogus_no_pct = r#"DL_PROG:{"status":"downloading","downloaded_bytes":10000000,"total_bytes_estimate":1024,"speed":500000.0,"eta":20}"#;
+        match parse_ytdlp_progress_line(bogus_no_pct).unwrap() {
+            ParsedProgressLine::Download {
+                percent,
+                total_bytes,
+                ..
+            } => {
+                assert!((percent.unwrap() - 50.0).abs() < 0.5);
+                assert_eq!(total_bytes, Some(20_000_000));
+            }
+            _ => panic!("expected Download"),
         }
     }
 
